@@ -1,15 +1,16 @@
 /*
- * dyneema_rig.ino — capstan rope test rig controller (Arduino UNO R4 Minima, RA4M1)
+ * dyneema_rig.ino — capstan rope test rig controller (Arduino Nano, ATmega328P @ 16 MHz)
  *
- * Hardware (all five signals are on RA4M1 port 1; direct register access is used)
- *   D2  PUL+  (DM542T)  P105    D5  HX711 DT   P102
- *   D3  DIR+  (DM542T)  P104    D6  HX711 SCK  P106
- *   D4  ENA+  (HIGH = motor de-energised)  P103
+ * Hardware (all five signals are on AVR port D; direct register access is used)
+ *   D2  HX711 DT   PD2          D5  DIR+  (DM542T)  PD5
+ *   D3  HX711 SCK  PD3          D6  ENA+  (HIGH = motor de-energised)  PD6
+ *   D4  PUL+  (DM542T)  PD4
  *   Signal minus terminals -> Arduino GND. DM542T 1600 pulse/rev, 50:1 gearbox,
  *   drum r = 11.25 mm (set the *rope centreline* radius with `SET reff`).
+ *   Board: arduino:avr:nano (new / Optiboot bootloader). Timer1 is used for stepping.
  *
  * Design notes
- *   - Steps come from a 20 kHz GPT timer interrupt running a 32-bit phase accumulator, so
+ *   - Steps come from a 20 kHz Timer1 interrupt running a 32-bit phase accumulator, so
  *     step timing never depends on loop(), serial traffic or HX711 reads.
  *     Max step rate 10 kHz (~8.8 mm/s of line). No AccelStepper / HX711 libraries.
  *   - The HX711 is polled (non-blocking): it is read only when DT is low (data ready).
@@ -32,15 +33,15 @@
 
 #include <Arduino.h>
 #include <EEPROM.h>
-#include <WDT.h>
-#include <FspTimer.h>
+#include <avr/wdt.h>
+#include <util/atomic.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rig_types.h"
 
 // ----------------------------------------------------------------- constants
-#define FW_VERSION "1.1.0-r4"
+#define FW_VERSION "1.2.0-nano"
 
 static const float HARD_FMAX_N     = 1200.0f;  // absolute cutoff — compile-time only
 static const float STEPS_PER_REV   = 1600.0f * 50.0f; // driver microsteps * gearbox
@@ -52,21 +53,21 @@ static const float LOADED_N        = 100.0f;   // above this, tightening speed <
 static const float NEG_FAULT_N     = -50.0f;   // force below this while active -> fault
 static const uint8_t AVG_SAMPLES   = 20;       // samples averaged by TARE / CAL
 
-// Pins. Arduino numbers for pinMode; port-1 bit masks for fast access.
-#define PUL_PIN 2
-#define DIR_PIN 3
-#define ENA_PIN 4
-#define HX_DT_PIN 5
-#define HX_SCK_PIN 6
-static const uint32_t PUL_M = 1u << 5;   // P105
-static const uint32_t DIR_M = 1u << 4;   // P104
-static const uint32_t DT_M  = 1u << 2;   // P102
-static const uint32_t SCK_M = 1u << 6;   // P106
-// PCNTR3: writing bits [15:0] sets outputs (POSR), bits [31:16] clears them (PORR).
-// One atomic store, no read-modify-write, so the ISR and main loop never race.
-static inline void p1Set(uint32_t m) { R_PORT1->PCNTR3 = m; }
-static inline void p1Clr(uint32_t m) { R_PORT1->PCNTR3 = m << 16; }
-static inline bool p1In(uint32_t m)  { return (R_PORT1->PCNTR2 & m) != 0; }  // PIDR = bits [15:0]
+// Pins. Arduino numbers for pinMode; port-D bit numbers for fast access (Nano D0-D7 = PD0-PD7).
+#define HX_DT_PIN 2
+#define HX_SCK_PIN 3
+#define PUL_PIN 4
+#define DIR_PIN 5
+#define ENA_PIN 6
+#define DT_B  PD2
+#define SCK_B PD3
+#define PUL_B PD4
+#define DIR_B PD5
+// With a constant bit number these compile to single SBI / CBI / SBIC instructions, which
+// are atomic, so the step ISR and the main loop can share PORTD without racing.
+#define pdSet(b) (PORTD |= _BV(b))
+#define pdClr(b) (PORTD &= (uint8_t)~_BV(b))
+#define pdIn(b)  ((PIND & _BV(b)) != 0)
 
 // ----------------------------------------------------------------- persistent config
 struct Config {
@@ -111,28 +112,25 @@ static void cfgDefaults() {
   cfg.accel = 20.0f; cfg.maxTravel = 150.0f; cfg.brkDrop = 0.5f; cfg.brkMin = 50.0f;
 }
 
-// Reset diagnostics state (see diagBoot below). In .noinit RAM: survives resets.
+// Reset diagnostics (see diagBoot below). In .noinit RAM: survives watchdog and reset-pin
+// resets (Optiboot leaves it alone), not power-off.
 struct Diag {
-  uint32_t magic, boots, crumb, upMs, prevCrumb, prevUpMs;
+  uint32_t magic, boots, upMs, prevUpMs;
+  uint16_t crumb, prevCrumb;
 };
 __attribute__((section(".noinit"))) static volatile Diag diag;
-static const uint32_t DIAG_MAGIC = 0x0D1A6001;
+static const uint32_t DIAG_MAGIC = 0x0D1A6002;
 static const char* rstName = "?";
-// Breadcrumb + uptime are mirrored into VBATT backup registers (bytes 16..23), which,
-// unlike RAM, are not touched by the R4 bootloader that runs on every reset.
-static inline void vbtWrite32(int at, uint32_t v) {
-  uint16_t old = R_SYSTEM->PRCR;
-  R_SYSTEM->PRCR = (uint16_t)(0xA500 | old | 0x02);        // unlock PRC1
-  R_SYSTEM->VBTBKR[at] = (uint8_t)v;         R_SYSTEM->VBTBKR[at + 1] = (uint8_t)(v >> 8);
-  R_SYSTEM->VBTBKR[at + 2] = (uint8_t)(v >> 16); R_SYSTEM->VBTBKR[at + 3] = (uint8_t)(v >> 24);
-  R_SYSTEM->PRCR = (uint16_t)(0xA500 | (old & 0xFF));
-}
-static inline uint32_t vbtRead32(int at) {
-  return (uint32_t)R_SYSTEM->VBTBKR[at] | ((uint32_t)R_SYSTEM->VBTBKR[at + 1] << 8) |
-         ((uint32_t)R_SYSTEM->VBTBKR[at + 2] << 16) | ((uint32_t)R_SYSTEM->VBTBKR[at + 3] << 24);
-}
-static inline void crumbSet(uint32_t n) { diag.crumb = n; vbtWrite32(16, n); }
-#define CRUMB(n) crumbSet(n)
+#define CRUMB(n) (diag.crumb = (n))
+
+// Optiboot clears MCUSR but hands the reset cause to the sketch in r2. Grab it before the
+// C runtime touches r2, and stop the watchdog early (it stays armed after a WDT reset).
+__attribute__((section(".noinit"))) static uint8_t bootR2;
+extern "C" void earlyInit0() __attribute__((naked, used, section(".init0")));
+extern "C" void earlyInit0() { __asm__ __volatile__("sts %0, r2\n" : "=m"(bootR2) :); }
+__attribute__((section(".noinit"))) static uint8_t resetFlags;   // .bss is cleared after .init3
+extern "C" void earlyInit3() __attribute__((naked, used, section(".init3")));
+extern "C" void earlyInit3() { resetFlags = MCUSR | bootR2; MCUSR = 0; wdt_disable(); }
 
 // ----------------------------------------------------------------- step generator (ISR)
 volatile uint32_t isrInc = 0;      // phase increment per tick
@@ -141,15 +139,14 @@ volatile int32_t  isrPos = 0;      // logical steps, + = line wound in
 static uint32_t isrPhase = 0;
 static volatile int8_t isrDirCur = 1;
 static bool     isrPulHigh = false;
-static FspTimer stepTimer;
 
-static inline void writeDirPin(int8_t logicalDir) {
-  if ((logicalDir > 0) ^ (cfg.dirInv != 0)) p1Set(DIR_M); else p1Clr(DIR_M);
+__attribute__((always_inline)) static inline void writeDirPin(int8_t logicalDir) {
+  if ((logicalDir > 0) ^ (cfg.dirInv != 0)) pdSet(DIR_B); else pdClr(DIR_B);
 }
 
-static void stepTick(timer_callback_args_t*) {
+ISR(TIMER1_COMPA_vect) {
   if (isrPulHigh) {                // finish the pulse started last tick (50 us wide)
-    p1Clr(PUL_M);
+    pdClr(PUL_B);
     isrPulHigh = false;
     return;                        // a carry can never occur on the tick after a carry
   }
@@ -161,35 +158,33 @@ static void stepTick(timer_callback_args_t*) {
   }
   uint32_t p = isrPhase + isrInc;
   if (p < isrPhase) {              // accumulator overflow -> one step
-    p1Set(PUL_M);
+    pdSet(PUL_B);
     isrPulHigh = true;
     isrPos += isrDirCur;
   }
   isrPhase = p;
 }
 
-// Driver inputs are opto LEDs (~7-16 mA). Use the RA4M1's medium drive strength
-// (Arduino's pinMode uses low drive). Output starts LOW.
-static void driverPinInit(uint8_t pin) {
-  R_IOPORT_PinCfg(NULL, g_pin_cfg[pin].pin,
-                  IOPORT_CFG_PORT_DIRECTION_OUTPUT | IOPORT_CFG_PORT_OUTPUT_LOW | IOPORT_CFG_DRIVE_MID);
-}
+// Driver inputs are opto LEDs (~7-16 mA); AVR pins are rated for 20 mA. Output starts LOW.
+static void driverPinInit(uint8_t pin) { digitalWrite(pin, LOW); pinMode(pin, OUTPUT); }
 
-static bool stepperInit() {
+static void stepperInit() {
   driverPinInit(PUL_PIN);
   driverPinInit(DIR_PIN);
   writeDirPin(1);
-  uint8_t type = GPT_TIMER;
-  int8_t ch = FspTimer::get_available_timer(type);
-  if (ch < 0) return false;
-  if (!stepTimer.begin(TIMER_MODE_PERIODIC, type, ch, (float)ISR_HZ, 0.0f, stepTick)) return false;
-  if (!stepTimer.setup_overflow_irq(8)) return false;     // above the default (12) priority
-  if (!stepTimer.open() || !stepTimer.start()) return false;
-  return true;
+  // Timer1, CTC mode (TOP = OCR1A), no prescaler: 16 MHz / 800 = 20 kHz.
+  noInterrupts();
+  TCCR1A = 0;
+  TCCR1B = _BV(WGM12) | _BV(CS10);
+  TCNT1 = 0;
+  OCR1A = (uint16_t)(F_CPU / ISR_HZ - 1);
+  TIFR1 = _BV(OCF1A);
+  TIMSK1 = _BV(OCIE1A);
+  interrupts();
 }
 
-static int32_t readPos() { return isrPos; }               // 32-bit loads are atomic on Cortex-M4
-static void writePos(int32_t p) { noInterrupts(); isrPos = p; interrupts(); }
+static int32_t readPos() { int32_t p; ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { p = isrPos; } return p; }
+static void writePos(int32_t p) { ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { isrPos = p; } }
 
 // ----------------------------------------------------------------- motion state (main loop)
 static float vCur = 0;      // commanded speed now, steps/s (signed)
@@ -209,7 +204,7 @@ static void applySpeed(float sps) {
 static void hardStop() { vCur = vTgt = 0; applySpeed(0); }
 
 // ----------------------------------------------------------------- HX711 (non-blocking poll)
-static inline bool hxReady() { return !p1In(DT_M); }
+static inline bool hxReady() { return !pdIn(DT_B); }
 
 static int32_t hxRead() {
   // 24 data bits + 1 pulse => channel A, gain 128. SCK high time kept ~1-2 us with
@@ -217,10 +212,10 @@ static int32_t hxRead() {
   uint32_t v = 0;
   for (uint8_t i = 0; i < 25; i++) {
     noInterrupts();
-    p1Set(SCK_M);
+    pdSet(SCK_B);
     delayMicroseconds(1);
-    uint8_t b = p1In(DT_M) ? 1 : 0;
-    p1Clr(SCK_M);
+    uint8_t b = pdIn(DT_B) ? 1 : 0;
+    pdClr(SCK_B);
     interrupts();
     if (i < 24) v = (v << 1) | b;
     delayMicroseconds(1);
@@ -283,7 +278,6 @@ static ResumeRec resumeRec;
 
 // ----------------------------------------------------------------- output (checksummed lines)
 static char obuf[112];
-static uint32_t txDropped = 0;
 static uint32_t hxBad = 0;            // rejected HX711 reads (stuck DT line, frozen value)
 static uint8_t olen = 0;
 
@@ -314,14 +308,13 @@ static void oEnd() {
   obuf[olen++] = hex[cs >> 4];
   obuf[olen++] = hex[cs & 15];
   obuf[olen++] = '\n';
-  // Never block on USB: if the host isn't draining the port (closed, frozen, unplugged)
-  // drop the line. Gaps show up host-side as missing sequence numbers.
-  uint32_t c = diag.crumb;
-  CRUMB(c | 0x100);                    // 0x1xx: inside availableForWrite
-  int room = Serial.availableForWrite();
+  // The Nano's UART (CH340 bridge) drains at 115200 whether or not a host has the port open,
+  // so a blocking write is bounded (~87 us/char, < 10 ms/line) and cannot deadlock. The
+  // core's 64-byte TX buffer is smaller than a data line, so lines are written, not dropped.
+  // Step timing is unaffected: it runs in the Timer1 interrupt.
+  uint16_t c = diag.crumb;
   CRUMB(c | 0x200);                    // 0x2xx: inside Serial.write
-  if (room >= (int)olen) Serial.write((const uint8_t*)obuf, olen);
-  else txDropped++;
+  Serial.write((const uint8_t*)obuf, olen);
   CRUMB(c);
 }
 
@@ -612,7 +605,7 @@ static void printParams() {
   oBegin('P'); oStr("calvalid"); oLong(cfg.calValid); oEnd();
   oBegin('P'); oStr("stepspermm"); oFloat(stepsPerMm(), 3); oEnd();
   oBegin('P'); oStr("hz"); oFloat(sampleHz, 1); oEnd();
-  oBegin('P'); oStr("txdrop"); oULong(txDropped); oEnd();
+  oBegin('P'); oStr("txdrop"); oStr("0"); oEnd();         // kept for the dashboard; never drops
   oBegin('P'); oStr("hxbad"); oULong(hxBad); oEnd();
   oBegin('P'); oStr("rst"); oStr(rstName); oEnd();
   oBegin('P'); oStr("boots"); oULong(diag.boots); oEnd();
@@ -806,79 +799,81 @@ static void serialPoll() {
 }
 
 // ----------------------------------------------------------------- reset diagnostics
-// Lives in .noinit RAM, which survives watchdog/software resets (not power-off). Each
+// Lives in .noinit RAM, which survives watchdog and reset-pin resets (not power-off). Each
 // section of loop() leaves a "breadcrumb"; after a reset, GET reports where the previous
-// run was and how long it had been up. A HardFault sets bit 15 and waits for the watchdog.
-
-extern "C" void HardFault_Handler(void) {
-  crumbSet(diag.crumb | 0x8000);
-  for (;;) {}                                  // watchdog resets us
-}
+// run was and how long it had been up.
 
 static void diagBoot() {
-  if (vbtRead32(28) != DIAG_MAGIC) {      // first boot ever: initialise the record
-    vbtWrite32(16, 0); vbtWrite32(20, 0); vbtWrite32(24, 0); vbtWrite32(28, DIAG_MAGIC);
+  if (diag.magic != DIAG_MAGIC || (resetFlags & _BV(PORF))) {   // power-up: RAM is garbage
+    diag.magic = DIAG_MAGIC; diag.boots = 0; diag.crumb = 0; diag.upMs = 0;
   }
-  diag.prevCrumb = vbtRead32(16);
-  diag.prevUpMs = vbtRead32(20);
-  diag.boots = vbtRead32(24) + 1;
-  vbtWrite32(24, diag.boots);
-  vbtWrite32(20, 0);
+  diag.prevCrumb = diag.crumb;
+  diag.prevUpMs = diag.upMs;
+  diag.boots++;
+  diag.upMs = 0;
   CRUMB(100);
 }
 
+// The old (pre-2018) Nano bootloader and Nano clones flashed with it hang in a watchdog
+// reset loop; this firmware needs the new (Optiboot) bootloader, FQBN arduino:avr:nano.
+
+// Nano EEPROM written by the old load-cell-only stand-in sketch (nano_loadcell.ino). If it
+// is present, keep its tare/calibration so the cell doesn't have to be recalibrated.
+struct LcCfg { uint16_t magic; int32_t offset; float scale; uint8_t calValid; };
+static const uint16_t LC_MAGIC = 0x4C43;
+
 // ----------------------------------------------------------------- setup / loop
 void setup() {
-  diagBoot();
-  // Reset cause: RSTSR0 bit0 = power-on, bits1-3 = low-voltage detect;
-  // RSTSR1 bit0 = IWDT, bit1 = WDT, bit2 = software. No flag = reset pin / USB re-enumeration.
-  uint16_t rst = (uint16_t)((R_SYSTEM->RSTSR1 << 8) | R_SYSTEM->RSTSR0);
-  R_SYSTEM->RSTSR0 = 0; R_SYSTEM->RSTSR1 = 0;            // clear flags for the next boot
-  rstName = (rst & 0x0200) ? "WDT" : (rst & 0x0001) ? "POWERON"
-          : (rst & 0x000E) ? "BROWNOUT" : (rst & 0x0400) ? "SOFTWARE"
-          : (rst & 0x0100) ? "IWDT" : "PIN";
-
   // Motor stays ENERGISED through boot: if we reset under load, holding is safer than
-  // letting the gearbox back-drive and dump the load.
+  // letting the gearbox back-drive and dump the load. (While the bootloader runs all pins
+  // float, which the DM542T also reads as ENA off = energised.)
   driverPinInit(ENA_PIN);                                 // LOW = enabled
-  pinMode(HX_SCK_PIN, OUTPUT); p1Clr(SCK_M);
-  pinMode(HX_DT_PIN, INPUT);
+  pinMode(HX_SCK_PIN, OUTPUT); pdClr(SCK_B);
+  pinMode(HX_DT_PIN, INPUT_PULLUP);    // a disconnected DT reads high -> HX_TIMEOUT, not fake data
+
+  diagBoot();
+  // Reset cause from MCUSR (via Optiboot's r2): WDRF, BORF, PORF, EXTRF.
+  rstName = (resetFlags & _BV(WDRF)) ? "WDT" : (resetFlags & _BV(PORF)) ? "POWERON"
+          : (resetFlags & _BV(BORF)) ? "BROWNOUT" : "PIN";
 
   CRUMB(101);
   EEPROM.get(CFG_ADDR, cfg);
-  if (cfg.magic != CFG_MAGIC || cfg.ver != CFG_VER) { CRUMB(102); cfgDefaults(); saveCfg(); }
+  if (cfg.magic != CFG_MAGIC || cfg.ver != CFG_VER) {
+    CRUMB(102);
+    LcCfg lc; EEPROM.get(CFG_ADDR, lc);
+    cfgDefaults();
+    if (lc.magic == LC_MAGIC && lc.calValid == 1 && fabs(lc.scale) >= 1.0f) {
+      cfg.offset = lc.offset; cfg.scale = lc.scale; cfg.calValid = 1;
+    }
+    saveCfg();
+  }
   CRUMB(103);
   if (cfg.fmax > HARD_FMAX_N) cfg.fmax = HARD_FMAX_N;
 
-  bool stepOk = stepperInit();
-  Serial.begin(115200);                  // native USB: the baud rate is nominal
-  // Do NOT call Serial.dtr() here: it makes the core ignore DTR, and then Serial.write()
-  // deadlocks when no host has the port open (watchdog reset every ~1.6 s). With DTR
-  // respected, output is discarded instantly while nobody is listening. Hosts must assert
-  // DTR (the dashboard and Arduino serial monitor do). No waiting for a host either:
-  // after a reset mid-test we must resume control immediately. BOOT may therefore be
-  // missed by the host; `GET` reports rst/boots, and the dashboard notices dev_ms reset.
+  stepperInit();
+  Serial.begin(115200);
+  // No waiting for a host: after a reset mid-test we must resume control immediately.
+  // Opening the port with DTR asserted resets a Nano, and the host's first command is
+  // usually swallowed by the bootloader, so announce ourselves and send the parameters
+  // unprompted. `GET` reports rst/boots, and the dashboard notices dev_ms going back.
   CRUMB(104);
 
-  CRUMB(105);
   EEPROM.get(RES_ADDR, resumeRec);
   resumePending = (resumeRec.magic == RES_MAGIC && resumeRec.active == 1);
 
   ev(F("BOOT")); oStr(FW_VERSION); oStr(rstName); oLong(cfg.calValid); oEnd();
-  if (!stepOk) {                         // can't generate steps: refuse to run, keep reporting
-    for (;;) { ev(F("FATAL")); oStr("step timer init failed"); oEnd(); delay(1000); }
-  }
+  CRUMB(105);
+  printParams();
   lastSampleMs = millis(); rateT0 = millis(); lastCtrlMs = millis(); lastMotionUs = micros();
   CRUMB(106);
-  WDT.begin(500);
+  wdt_enable(WDTO_500MS);
   CRUMB(107);
 }
 
 void loop() {
   CRUMB(1);
-  static uint32_t lastUpSave = 0;
-  if (millis() - lastUpSave >= 50) { lastUpSave = millis(); vbtWrite32(20, lastUpSave); }
-  WDT.refresh();
+  diag.upMs = millis();
+  wdt_reset();
   CRUMB(2);
   serialPoll();
   CRUMB(3);
@@ -891,7 +886,7 @@ void loop() {
   if (hxReady() && micros() - lastTryUs >= 2000) {
     lastTryUs = micros();
     int32_t raw = hxRead();
-    bool doutReleased = p1In(DT_M);
+    bool doutReleased = pdIn(DT_B);
     sameCount = (raw == prevRaw) ? sameCount + 1 : 0;
     prevRaw = raw;
     CRUMB(4);

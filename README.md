@@ -14,26 +14,25 @@ commands, and logs everything to CSV.
 
 ## 1. Boot the firmware
 
-**You need:** an Arduino **UNO R4 Minima**, and the Arduino IDE 2.x or `arduino-cli` with the
-*Arduino UNO R4 Boards* core (`arduino:renesas_uno`) installed. No extra libraries are needed.
+**You need:** an Arduino **Nano** (ATmega328P; clones with a CH340 USB chip are fine) with the
+**new (Optiboot) bootloader**, and the Arduino IDE 2.x or `arduino-cli` with the *Arduino AVR
+Boards* core (`arduino:avr`) installed. No extra libraries are needed.
+
+> A Nano with the **old** bootloader resets forever after a watchdog reset. If uploads only work
+> with *Processor → ATmega328P (Old Bootloader)*, reflash the bootloader (*Tools → Burn
+> Bootloader* with an ISP programmer and *Processor → ATmega328P*).
 
 ### Option A: Arduino IDE
 1. Open `dyneema_rig/dyneema_rig.ino`.
-2. *Tools → Board →* **Arduino UNO R4 Minima**, and select its port.
+2. *Tools → Board →* **Arduino Nano**, *Processor →* **ATmega328P**, and select its port.
 3. Click **Upload**.
 
-### Option B: helper script (recommended on Windows)
+### Option B: helper script
 ```
 pip install -r requirements.txt
 python tools/upload.py            # auto-detects the board
-python tools/upload.py --port COM5
+python tools/upload.py --port COM6
 ```
-The script compiles the sketch, puts the board into its bootloader and uploads. If it asks you
-to, **double-tap the RESET button** (the LED starts pulsing) and it finishes on its own.
-
-> **Why the helper exists:** on Windows the R4's automatic "jump to bootloader" step often fails
-> with `Lost device after RESET?` / `exit status 74`. Double-tapping RESET puts the board in the
-> bootloader by hand, and the upload then works. The script handles the waiting for you.
 
 Close the dashboard before uploading, because only one program can hold the serial port at a time.
 
@@ -73,7 +72,7 @@ With the **rope off the drum** (or slack with its end free):
 5. **Exit bench mode**. Bench mode is also cleared on every reboot.
 
 ### 3.2 Load cell
-1. Wire the HX711: VCC → 5V, GND → GND, **DT → D5**, **SCK → D6**. The load cell goes to
+1. Wire the HX711: VCC → 5V, GND → GND, **DT → D2**, **SCK → D3**. The load cell goes to
    E+/E−/A+/A−. **Get all** → `hz` should read about 10, or about 80 if the HX711's RATE pin is
    tied high. **80 Hz is strongly recommended**: it tightens the force cutoff and break detection.
 2. **Tare:** rope slack, nothing pulling on the cell → **Setup → Tare** → *Yes*. The reading goes to about 0 N.
@@ -142,9 +141,11 @@ Firmware limits do not replace a **hardware E-stop**. Make sure something physic
 DM542T current until the motor stalls at about 1400 N (measure it with the load cell) makes it
 physically unable to reach the load cell's 1961 N or the gearbox rating, even if the firmware fails.
 
-**R4 pin drive:** the RA4M1 is rated for 8 mA per pin (the firmware sets medium drive), while the
-DM542T opto inputs draw roughly 7–16 mA. It usually works, but it is out of spec. For unattended
-runs, add a 74HCT244/245 buffer (or one transistor per line) on PUL+/DIR+/ENA+.
+**Resets when the port opens:** like every classic Nano, the board resets when a program opens
+its serial port (the dashboard asserts DTR). The motor stays energised through the ~1 s reboot,
+and an active HOLD resumes, but a running RAMP or CYCLE ends. Don't reconnect the dashboard in
+the middle of a ramp or cycle. A 10 µF capacitor from RESET to GND stops this auto-reset (remove
+it, or press RESET at the right moment, to upload).
 
 ---
 
@@ -152,11 +153,11 @@ runs, add a 74HCT244/245 buffer (or one transistor per line) on PUL+/DIR+/ENA+.
 
 | Arduino pin | Signal | Notes |
 |---|---|---|
-| D2 | DM542T PUL+ | step pulses from a 20 kHz timer interrupt (max about 8.8 mm/s of line) |
-| D3 | DM542T DIR+ | |
-| D4 | DM542T ENA+ | HIGH = motor de-energised |
-| D5 | HX711 DT | |
-| D6 | HX711 SCK | |
+| D2 | HX711 DT | |
+| D3 | HX711 SCK | |
+| D4 | DM542T PUL+ | step pulses from a 20 kHz timer interrupt (max about 8.8 mm/s of line) |
+| D5 | DM542T DIR+ | |
+| D6 | DM542T ENA+ | HIGH = motor de-energised |
 | GND | PUL−, DIR−, ENA−, HX711 GND | |
 
 Drive train: StepperOnline 23HS30-2904S-EGS50 (NEMA 23, 50:1 planetary), DM542T at 1600
@@ -166,8 +167,8 @@ pulses/rev on 36 V. That gives 0.884 µm of line per microstep at r = 11.25 mm.
 
 ## 7. Serial protocol (115200 8N1, USB)
 
-The host must assert **DTR** (the dashboard and the Arduino serial monitor do). Without DTR the
-board neither sends nor accepts anything; this avoids a deadlock in the R4 core's USB stack.
+The board sends `BOOT` and a full parameter list (`P` lines) unprompted at every boot, because
+the first command after the port opens is usually lost while the Nano's bootloader runs.
 
 Every device line ends in `*HH`, where HH is the XOR of all characters before `*`, in hex. The
 dashboard drops lines that fail the check. Host commands may carry the same suffix (the
@@ -225,9 +226,10 @@ samples" in the status bar).
 
 | Symptom | Cause / fix |
 |---|---|
-| Upload fails with `exit status 74` | Double-tap RESET and retry, or use `tools/upload.py`. |
+| Upload fails with `not in sync` / `resp=0x00` | Close the dashboard and serial monitor. If it still fails, the Nano may have the old bootloader (see section 1). |
 | Dashboard says "not connected" or the port keeps disappearing | Check **Get all** → `rst`, `boots`, `prevcrumb`. A repeating `WDT` reset means the firmware is hanging somewhere; `prevcrumb` records where the previous run stopped (see `CRUMB(...)` in the sketch). |
 | Force frozen at 0 / `HX_TIMEOUT` | HX711 unpowered or DT/SCK swapped or loose. `hxbad` counts rejected reads. |
+| Force ≈ 2400 N / `OVERFORCE` at idle, raw ≈ 8,380,000 | HX711 input near full scale: an A+/A− wire is open or loose (or on B+/B−). Shorting A+ to A− should give a raw value near 0; if it does, the module is fine and the fault is in the cell wiring. Brief spikes to the same value mean an intermittent contact. |
 | Force reads negative in tension | Redo calibration with the load applied in tension. |
 | Motor turns the wrong way | `SET dirinv 1`, then `SAVE`. |
 
@@ -236,12 +238,12 @@ samples" in the status bar).
 ## Repository layout
 
 ```
-dyneema_rig/dyneema_rig.ino   firmware (UNO R4 Minima; core libraries only: WDT, EEPROM, FspTimer)
+dyneema_rig/dyneema_rig.ino   firmware (Arduino Nano / ATmega328P; core libraries only: EEPROM)
 dyneema_rig/rig_types.h       enums (kept separate for the Arduino prototype generator)
 dashboard/rig_dashboard.py    PC dashboard: live plots, commands, CSV logging, auto-reconnect
 dashboard/rig_protocol.py     line protocol (checksums, parsing)
 dashboard/rig_sim.py          simulated rig for testing the dashboard without hardware
-tools/upload.py               compile + upload helper that handles the R4 bootloader
+tools/upload.py               compile + upload helper (auto-detects the Nano's port)
 tests/test_dashboard.py       headless tests: protocol, plot decimation, reconnect + logging (simulator)
 ```
 
