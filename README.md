@@ -98,11 +98,12 @@ With the **rope off the drum** (or slack with its end free):
 | Creep (constant tension) | **Hold**: setpoint, approach rate, duration | `HOLD <N> [N/s]` |
 | Tensile to break, constant displacement rate | **Ramp** | `RAMP <mm/min>` (≤ 120) |
 | Tensile to break, constant force rate | **Ramp** | `RAMPF <N/s>` |
+| Add (or remove) a set amount of force, then stop | Console | `INCR <ΔN> [N/s]` |
 | Cyclic between force limits | **Cycle** | `CYCLE <lo> <hi> <mm/min> <count> [dwell_s]` |
 | Jog / unload | **Setup**: Tighten / Loosen | `MOVE <mm> [mm/s]` (+ = tighten) |
 
 - Recording starts automatically when a test starts (*Auto-start recording*). Set a **Sample tag**
-  first, e.g. `bowline_2mm_s1`.
+  first: Run ID - termination type - spec - material - dyneema, e.g. `001-screw-uni-PLA-08R`.
 - To **unload**, use **Loosen**. Do not use *Motor OFF*: the 50:1 planetary back-drives under
   load and dumps the tension uncontrolled.
 - A hold's *duration* is timed by the PC. If the PC or the link dies, the rig keeps holding
@@ -179,7 +180,7 @@ dashboard always adds it). Commands are case-insensitive.
 | Line | Fields |
 |---|---|
 | `D` | `ms, seq, force_N, raw, pos_mm, vel_mm_s, mode, setpoint_N, fault`, one per load-cell sample (÷ `stream`), or a 10 Hz heartbeat with `force = nan` while the load cell is silent |
-| `E` | `ms, NAME, …`: `BOOT version,reset_cause,cal_valid` · `BREAK mode,peak,peak_pos,force` · `END mode,reason,peak,peak_pos` · `FAULT code,mode,force,pos` · `CYCLE n,peak,valley,pos` · `TARED` · `CALIBRATED` · `CALFAIL` · `RESUME` · `NORESUME` · `NOCELL` |
+| `E` | `ms, NAME, …`: `BOOT version,reset_cause,cal_valid` · `BREAK mode,peak,peak_pos,force` · `END mode,reason,peak,peak_pos` · `FAULT code,mode,force,pos` · `CYCLE n,peak,valley,pos` · `INCR start_force,target` · `TARED` · `CALIBRATED` · `CALFAIL` · `RESUME` · `NORESUME` · `NOCELL` |
 | `K` | `CMD`: command accepted |
 | `X` | `CMD, reason`: command rejected |
 | `P` | `key, value`: reply to `GET` |
@@ -190,6 +191,7 @@ dashboard always adds it). Commands are case-insensitive.
 |---|---|
 | `HOLD <N> [N/s]` | Constant-tension hold. Re-issue to change the target. Runs until `STOP`. |
 | `RAMP <mm/min>` / `RAMPF <N/s>` | Ramp to break or `fmax` |
+| `INCR <ΔN> [N/s]` | Change the tension by ΔN from its present value (negative = remove) at the given rate (default 20 N/s), then stop and hold position. Ends with `END INCR DONE`. |
 | `CYCLE <lo> <hi> <mm/min> <count> [dwell_s]` | Cycle between force limits (count 0 = run indefinitely) |
 | `MOVE <mm> [mm/s]` | Relative move, + = tighten (≤ 8 mm/s) |
 | `STOP` / `ESTOP` | Stop with / without deceleration. The motor keeps holding. |
@@ -197,6 +199,7 @@ dashboard always adds it). Commands are case-insensitive.
 | `ON` / `OFF` | Energise / de-energise the driver |
 | `NOCELL 1` / `NOCELL 0` | Bench mode without a load cell (MOVE only) / back to normal |
 | `TARE` · `CAL <N>` · `ZERO` | Zero force · span calibration · zero position |
+| `FLIPCAL` | Reverse the sign of the stored calibration and save it (idle only) |
 | `SET <key> <value>` | `fmax kp ki vhold vload accel travel brkdrop brkmin reff dirinv stream` |
 | `GET` · `SAVE` · `DEFAULTS` · `PING` | List parameters · store them on the board · restore defaults (keeps calibration) · liveness check |
 
@@ -230,7 +233,7 @@ samples" in the status bar).
 | Dashboard says "not connected" or the port keeps disappearing | Check **Get all** → `rst`, `boots`, `prevcrumb`. A repeating `WDT` reset means the firmware is hanging somewhere; `prevcrumb` records where the previous run stopped (see `CRUMB(...)` in the sketch). |
 | Force frozen at 0 / `HX_TIMEOUT` | HX711 unpowered or DT/SCK swapped or loose. `hxbad` counts rejected reads. |
 | Force ≈ 2400 N / `OVERFORCE` at idle, raw ≈ 8,380,000 | HX711 input near full scale: an A+/A− wire is open or loose (or on B+/B−). Shorting A+ to A− should give a raw value near 0; if it does, the module is fine and the fault is in the cell wiring. Brief spikes to the same value mean an intermittent contact. |
-| Force reads negative in tension | Redo calibration with the load applied in tension. |
+| Force reads negative in tension | Redo calibration with the load applied in tension, or, if the magnitude is right, **Setup → Flip force sign** (`FLIPCAL`). |
 | Motor turns the wrong way | `SET dirinv 1`, then `SAVE`. |
 
 ---

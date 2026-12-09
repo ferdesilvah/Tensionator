@@ -37,7 +37,8 @@ BAUD = 115200
 SIM_PORT = "SIM"
 STALL_PING_S = 2.0       # no data this long -> send PING
 STALL_RECONNECT_S = 5.0  # no data this long -> close and reopen the port
-TEST_MODES = {"HOLD", "RAMP", "RAMPF", "CYCLE"}
+TEST_MODES = {"HOLD", "RAMP", "RAMPF", "CYCLE", "INCR"}
+UNLOADED_MAX_N = 5.0     # |force| above this when zeroing position counts as "loaded"
 
 
 def iso_now(t: float) -> str:
@@ -403,6 +404,9 @@ class App:
         self.hold_lbl.pack(side="left", padx=10)
         self.rec_lbl = ttk.Label(ro, text="not recording", font=("Segoe UI", 11))
         self.rec_lbl.pack(side="right")
+        # red/green "set up" lights: green once done this connection, red after (re)connect
+        self.zero_ind = self._make_ind(ro, "Pos zeroed")
+        self.tare_ind = self._make_ind(ro, "Force tared")
 
         body = ttk.PanedWindow(self.root, orient="horizontal")
         body.pack(fill="both", expand=True)
@@ -443,6 +447,19 @@ class App:
         ttk.Label(h, text="Duration is timed by this PC. If the PC or link\n"
                           "drops, the rig keeps holding until STOP.", foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w")
 
+        # --- force step (INCR)
+        st = ttk.Frame(nb, padding=6)
+        nb.add(st, text="Step")
+        self.st_amt = self._entry(st, "Amount (N)", "50", 0)
+        self.st_rate = self._entry(st, "Rate (N/s)", "20", 1)
+        sb = ttk.Frame(st)
+        sb.grid(row=2, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Button(sb, text="Add force", command=lambda: self._start_step(+1)).pack(side="left", expand=True, fill="x")
+        ttk.Button(sb, text="Remove force", command=lambda: self._start_step(-1)).pack(side="left", expand=True, fill="x")
+        ttk.Label(st, text="Changes the tension by this amount from where\n"
+                           "it is now, then stops (motor holds position;\n"
+                           "force will drift with creep).", foreground="#666").grid(row=3, column=0, columnspan=2, sticky="w")
+
         # --- ramp
         r = ttk.Frame(nb, padding=6)
         nb.add(r, text="Ramp")
@@ -476,20 +493,24 @@ class App:
         ttk.Button(s, text="Tare (rope slack!)", command=self._tare).grid(row=4, column=0, columnspan=2, sticky="ew")
         self.cal_n = self._entry(s, "Known load (N)", "98.07", 5)
         ttk.Button(s, text="Calibrate with known load", command=self._cal).grid(row=6, column=0, columnspan=2, sticky="ew")
-        ttk.Separator(s).grid(row=7, column=0, columnspan=2, sticky="ew", pady=6)
-        ttk.Label(s, text="Parameter").grid(row=8, column=0, sticky="w")
+        ff = ttk.Frame(s)
+        ff.grid(row=7, column=0, columnspan=2, sticky="ew")
+        ttk.Button(ff, text="Flip force sign", command=self._flipcal).pack(side="left", expand=True, fill="x")
+        ttk.Button(ff, text="Flip motor direction", command=self._flipdir).pack(side="left", expand=True, fill="x")
+        ttk.Separator(s).grid(row=8, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Label(s, text="Parameter").grid(row=9, column=0, sticky="w")
         self.p_key = ttk.Combobox(s, width=9, values=["fmax", "kp", "ki", "vhold", "vload", "accel", "travel",
                                                        "brkdrop", "brkmin", "reff", "dirinv", "stream"])
-        self.p_key.grid(row=8, column=1, sticky="w")
-        self.p_val = self._entry(s, "Value", "", 9)
+        self.p_key.grid(row=9, column=1, sticky="w")
+        self.p_val = self._entry(s, "Value", "", 10)
         pf = ttk.Frame(s)
-        pf.grid(row=10, column=0, columnspan=2, sticky="ew")
+        pf.grid(row=11, column=0, columnspan=2, sticky="ew")
         ttk.Button(pf, text="Set", command=self._set_param).pack(side="left", expand=True, fill="x")
         ttk.Button(pf, text="Get all", command=lambda: self._send("GET")).pack(side="left", expand=True, fill="x")
         ttk.Button(pf, text="Save to EEPROM", command=lambda: self._send("SAVE")).pack(side="left", expand=True, fill="x")
-        ttk.Separator(s).grid(row=11, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Separator(s).grid(row=12, column=0, columnspan=2, sticky="ew", pady=6)
         bm = ttk.Frame(s)
-        bm.grid(row=12, column=0, columnspan=2, sticky="ew")
+        bm.grid(row=13, column=0, columnspan=2, sticky="ew")
         ttk.Button(bm, text="Bench mode (no load cell)…", command=self._bench_on).pack(side="left", expand=True, fill="x")
         ttk.Button(bm, text="Exit bench mode", command=lambda: self._send("NOCELL 0")).pack(side="left", expand=True, fill="x")
 
@@ -499,7 +520,11 @@ class App:
         ttk.Entry(lg, textvariable=self.out_dir, width=34).grid(row=0, column=0, sticky="ew")
         ttk.Button(lg, text="…", width=3, command=self._browse).grid(row=0, column=1)
         self.tag_var = tk.StringVar(value="")
-        ttk.Label(lg, text="Sample tag (e.g. bowline_3mm_s1)").grid(row=1, column=0, sticky="w")
+        th = ttk.Frame(lg)
+        th.grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Label(th, text="Sample tag").pack(anchor="w")
+        ttk.Label(th, text="Run ID - termination - spec - material - dyneema\ne.g. 001-screw-uni-PLA-08R",
+                  foreground="#666", font=("Segoe UI", 8)).pack(anchor="w")
         ttk.Entry(lg, textvariable=self.tag_var, width=34).grid(row=2, column=0, columnspan=2, sticky="ew")
         self.rec_btn = ttk.Button(lg, text="Start recording", command=self._toggle_rec)
         self.rec_btn.grid(row=3, column=0, columnspan=2, sticky="ew", pady=2)
@@ -597,10 +622,26 @@ class App:
         else:
             self._connect()
 
+    @staticmethod
+    def _set_ind(dot: tk.Label, ok: bool) -> None:
+        dot.configure(fg="#2e7d32" if ok else "#c62828")
+
+    def _make_ind(self, parent: ttk.Frame, name: str) -> tk.Label:
+        """Status light: a coloured dot followed by a plain label. Returns the dot."""
+        f = ttk.Frame(parent)
+        f.pack(side="right", padx=(0, 14))
+        dot = tk.Label(f, text="●", font=("Segoe UI", 14))
+        dot.pack(side="left")
+        ttk.Label(f, text=name, font=("Segoe UI", 11)).pack(side="left", padx=(2, 0))
+        self._set_ind(dot, False)
+        return dot
+
     def _connect(self) -> None:
         port = self.port_var.get().split(" ")[0]
         if not port:
             return
+        self._set_ind(self.tare_ind, False)
+        self._set_ind(self.zero_ind, False)
         self.link.connect(port)
         self.conn_btn.configure(text="Disconnect")
 
@@ -631,6 +672,13 @@ class App:
             self.hold_deadline = time.time() + dur * 60 if dur and dur > 0 else None
             if self.logger.active:
                 self.logger.event(time.time(), "UI", f"hold {sp:g} N, {rate:g} N/s, {dur:g} min")
+
+    def _start_step(self, sign: int) -> None:
+        amt, rate = self._num(self.st_amt, "amount"), self._num(self.st_rate, "rate")
+        if amt is None or rate is None:
+            return
+        if self._send(f"INCR {sign * abs(amt):g} {rate:g}"):
+            self._maybe_autorec("step")
 
     def _start_ramp(self) -> None:
         v = self._num(self.r_rate, "rate")
@@ -665,6 +713,28 @@ class App:
         n = self._num(self.cal_n, "known load")
         if n is not None and messagebox.askyesno("Calibrate", f"Is exactly {n:g} N applied to the load cell now?"):
             self._send(f"CAL {n:g}")
+
+    def _flipcal(self) -> None:
+        if messagebox.askyesno("Flip force sign", "Reverse the sign of the force reading and store it?\n"
+                                                  "Use this if tightening the rope reads negative."):
+            self._send("FLIPCAL")
+
+    def _flipdir(self) -> None:
+        cur = self.params.get("dirinv")
+        if cur is None:
+            messagebox.showerror("Flip motor direction", "Current direction setting unknown — connect, or press Get all.")
+            return
+        try:
+            new = 0 if int(float(cur)) else 1
+        except ValueError:
+            messagebox.showerror("Flip motor direction", f"Unexpected dirinv value '{cur}'.")
+            return
+        if messagebox.askyesno("Flip motor direction", "Reverse which way the motor turns to tighten, and store it?\n"
+                                                       "Use this if Tighten / Add force loosens the rope.\n"
+                                                       "Motor must be stopped."):
+            if self._send(f"SET dirinv {new}"):
+                self._send("SAVE")
+                self._send("GET")
 
     def _set_param(self) -> None:
         k, v = self.p_key.get().strip(), self.p_val.get().strip()
@@ -749,7 +819,7 @@ class App:
             s: Sample = payload
             self.last = s
             self.rate_n += 1
-            self.data.add(t - self.t0, s.force, s.pos, s.setpoint if s.mode in ("HOLD", "RAMPF", "CYCLE") else np.nan)
+            self.data.add(t - self.t0, s.force, s.pos, s.setpoint if s.mode in ("HOLD", "RAMPF", "CYCLE", "INCR") else np.nan)
             self.f_lbl.configure(text=f"{s.force:8.2f} N")
             self.p_lbl.configure(text=f"{s.pos:9.4f} mm")
             self.mode_lbl.configure(text=f"mode: {s.mode}")
@@ -764,10 +834,20 @@ class App:
             name = payload[0] if payload else "?"
             self._log("EVENT " + ",".join(payload),
                       "err" if name in ("FAULT", "BREAK", "BOOT", "NORESUME", "REBOOT_DETECTED") else "ev")
+            if name == "TARED":
+                self._set_ind(self.tare_ind, True)
+            elif name in ("BOOT", "REBOOT_DETECTED"):   # position counter restarts on reboot
+                self._set_ind(self.zero_ind, False)
             if name in ("BOOT", "REBOOT_DETECTED") and self.last is not None and self.last.mode in TEST_MODES:
                 self._log(f"device rebooted during {self.last.mode}! (HOLD resumes automatically if load was kept)", "err")
         elif kind == "ack":
             self._log("ok " + ",".join(payload))
+            if payload and payload[0] == "ZERO":
+                loaded = self.last is not None and abs(self.last.force) > UNLOADED_MAX_N
+                self._set_ind(self.zero_ind, not loaded)
+                if loaded:
+                    self._log(f"position zeroed under load ({self.last.force:.1f} N) — slacken the rope "
+                              "and press Zero pos again", "err")
         elif kind == "err":
             self._log("ERROR " + ",".join(payload), "err")
         elif kind == "param":

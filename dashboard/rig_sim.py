@@ -113,6 +113,12 @@ class SimDevice:
             step = self.rate * dt
             self.sp = min(self.sp + step, self.target) if self.sp < self.target else max(self.sp - step, self.target)
             self.vel = max(-2.0, min(2.0, 0.005 * (self.sp - f)))
+        elif m == "INCR":
+            step = self.rate * dt
+            self.sp = min(self.sp + step, self.target) if self.sp < self.target else max(self.sp - step, self.target)
+            self.vel = max(-2.0, min(2.0, 0.005 * (self.sp - f) + 0.05 * math.copysign(1, self.target - f)))
+            if (f >= self.target) == self.incr_up:
+                self._end("DONE")
         elif m == "MOVE":
             rem = self.move_to - self.pos
             if abs(rem) < 0.01:
@@ -138,6 +144,8 @@ class SimDevice:
         self.seq += 1
         if m == "HOLD":
             sp = self.sp
+        elif m == "INCR":
+            sp = self.target
         elif m == "CYCLE":
             sp = self.cy["hi"] if self.cy["up"] else self.cy["lo"]
         else:
@@ -165,6 +173,9 @@ class SimDevice:
             if self.mode != "HOLD":
                 self.sp = f
             self.mode, self.target, self.rate = "HOLD", a[0], a[1] if len(a) > 1 else 20.0
+        elif c == "INCR" and a:
+            self.mode, self.target, self.rate, self.sp = "INCR", f + a[0], a[1] if len(a) > 1 else 20.0, f
+            self.incr_up = a[0] > 0
         elif c == "RAMP" and a:
             self.mode, self.vel = "RAMP", a[0] / 60.0
         elif c == "MOVE" and a:
@@ -175,11 +186,18 @@ class SimDevice:
         elif c == "ZERO":
             self.pos = 0.0
         elif c == "GET":
-            for k, v in (("fw", "sim"), ("hardfmax", "1200.0"), ("fmax", "1100.0"), ("hz", "10.0")):
+            for k, v in (("fw", "sim"), ("hardfmax", "1200.0"), ("fmax", "1100.0"), ("hz", "10.0"),
+                         ("dirinv", str(getattr(self, "dirinv", 0)))):
                 self._emit("P", f"{k},{v}")
+        elif c == "SET" and len(tok) >= 3 and tok[1] == "DIRINV":
+            self.dirinv = 1 if _isnum(tok[2]) and float(tok[2]) else 0
+        elif c == "TARE":
+            self._emit("K", c)
+            self._emit("E", f"{self._ms()},TARED,0")
+            return
         elif c == "RESETSIM":                    # sim-only: re-tie a fresh rope
             self.broken, self.pos, self.creep = False, 0.0, 0.0
-        elif c not in ("PING", "ON", "TARE", "CAL", "SET", "SAVE", "RAMPF", "DEFAULTS"):
+        elif c not in ("PING", "ON", "TARE", "CAL", "SET", "SAVE", "RAMPF", "DEFAULTS", "FLIPCAL"):
             self._emit("X", f"{c},unknown command")
             return
         self._emit("K", c)

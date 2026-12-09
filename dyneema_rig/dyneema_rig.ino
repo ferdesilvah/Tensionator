@@ -35,13 +35,14 @@
 #include <EEPROM.h>
 #include <avr/wdt.h>
 #include <util/atomic.h>
+#include <util/delay.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "rig_types.h"
 
 // ----------------------------------------------------------------- constants
-#define FW_VERSION "1.2.0-nano"
+#define FW_VERSION "1.2.3-nano"
 
 static const float HARD_FMAX_N     = 1200.0f;  // absolute cutoff — compile-time only
 static const float STEPS_PER_REV   = 1600.0f * 50.0f; // driver microsteps * gearbox
@@ -209,16 +210,19 @@ static inline bool hxReady() { return !pdIn(DT_B); }
 static int32_t hxRead() {
   // 24 data bits + 1 pulse => channel A, gain 128. SCK high time kept ~1-2 us with
   // interrupts masked per bit (HX711 powers down if SCK stays high > 60 us).
+  // On AVR delayMicroseconds(1) returns at once, so DT used to be sampled ~0.3 us after
+  // SCK rose. That lost the MSB whenever DOUT had to rise for it (any negative reading,
+  // e.g. -38 read as 8388570 -> false OVERFORCE). _delay_us is cycle-exact: wait 2 us.
   uint32_t v = 0;
   for (uint8_t i = 0; i < 25; i++) {
     noInterrupts();
     pdSet(SCK_B);
-    delayMicroseconds(1);
+    _delay_us(2);
     uint8_t b = pdIn(DT_B) ? 1 : 0;
     pdClr(SCK_B);
     interrupts();
     if (i < 24) v = (v << 1) | b;
-    delayMicroseconds(1);
+    _delay_us(1);
   }
   if (v & 0x800000UL) v |= 0xFF000000UL;   // sign-extend 24 -> 32
   return (int32_t)v;
@@ -226,7 +230,7 @@ static int32_t hxRead() {
 
 // ----------------------------------------------------------------- modes / test state
 // Mode / Fault enums live in rig_types.h (Arduino's prototype generator needs them early)
-static const char* const MODE_NAMES[] = {"IDLE","MOVE","HOLD","RAMP","RAMPF","CYCLE","TARE","CAL"};
+static const char* const MODE_NAMES[] = {"IDLE","MOVE","HOLD","RAMP","RAMPF","CYCLE","INCR","TARE","CAL"};
 static const char* const FAULT_NAMES[] = {"NONE","OVERFORCE","HX_TIMEOUT","HX_SATURATED","NEG_FORCE","TRAVEL"};
 
 static Mode mode = M_IDLE;
@@ -254,6 +258,9 @@ static float spTarget = 0, spCur = 0, spRate = 0, holdI = 0;
 static uint32_t lastCtrlMs = 0;
 // RAMP
 static float rampSps = 0;
+// INCR (force step: change tension by a set amount, then stop)
+static float incTarget = 0;
+static int8_t incDir = 0;           // +1 adding force, -1 removing
 // CYCLE
 static float cyLo = 0, cyHi = 0, cySps = 0, cyDwellS = 0;
 static uint16_t cyN = 0, cyDone = 0;
@@ -377,13 +384,13 @@ static void onSample(int32_t raw) {
   // ---- safety checks (all modes) -------------------------------------------------
   if (raw >= 0x7FFFFF || raw <= -0x800000L) { if (faultCode != F_HX_SAT) fault(F_HX_SAT); }
   else if (force > HARD_FMAX_N && (faultCode == F_NONE || vCur > 0)) fault(F_OVERFORCE);
-  else if (mode >= M_HOLD && mode <= M_CYCLE) {
+  else if (mode >= M_HOLD && mode <= M_INCR) {
     if (force < NEG_FAULT_N) fault(F_NEGFORCE);
     else if (labs(pos - testStartPos) > (int32_t)(cfg.maxTravel * spm)) fault(F_TRAVEL);
   }
 
   // ---- peak tracking & break detection for force tests --------------------------
-  if (mode == M_RAMP || mode == M_RAMPF || mode == M_HOLD) {
+  if (mode == M_RAMP || mode == M_RAMPF || mode == M_HOLD || mode == M_INCR) {
     if (force > peakF) { peakF = force; peakPosMm = pos / spm; }
     // Force-controlled modes compare against min(peak, setpoint) so that deliberately
     // lowering a HOLD setpoint is not mistaken for a rupture.
@@ -402,7 +409,8 @@ static void onSample(int32_t raw) {
 
   switch (mode) {
     case M_HOLD:
-    case M_RAMPF: {
+    case M_RAMPF:
+    case M_INCR: {
       // setpoint slews toward target at spRate (RAMPF: target is fmax)
       float step = spRate * dt;
       if (spCur < spTarget) spCur = min(spCur + step, spTarget);
@@ -416,6 +424,11 @@ static void onSample(int32_t raw) {
       v = constrain(cfg.kp * e + holdI, -vmax, vmax);
       vTgt = v * spm;
       if (mode == M_RAMPF && force >= cfg.fmax) { hardStop(); enterIdle(F("FLIMIT")); }
+      // INCR: the setpoint runs past the target (like RAMPF) so the force keeps moving at the
+      // set rate instead of creeping in asymptotically; stop the moment it reaches the target.
+      if (mode == M_INCR && (incDir > 0 ? force >= incTarget : force <= incTarget)) {
+        hardStop(); enterIdle(F("DONE"));
+      }
       break;
     }
     case M_RAMP:
@@ -517,6 +530,7 @@ static void onSample(int32_t raw) {
 static void emitData(float f, int32_t raw) {
   float spm = stepsPerMm();
   float sp = (mode == M_HOLD || mode == M_RAMPF) ? spCur
+           : mode == M_INCR ? incTarget
            : (mode == M_CYCLE ? (cyUp ? cyHi : cyLo) : 0.0f);
   lastDataMs = millis();
   oBegin('D');
@@ -724,6 +738,12 @@ static void handleCommand(char* line) {
     if (n < 2 || a1 < 10) { sendErr(c, F("usage: CAL <known_N >= 10>")); return; }
     calKnownN = a1; avgSum = 0; avgN = 0; mode = M_CAL; sendOk(c); return;
   }
+  if (!strcmp(c, "FLIPCAL")) {       // reverse the force sign (cell mounted the other way round)
+    if (mode != M_IDLE || fabs(vCur) > 0) { sendErr(c, F("stop first")); return; }
+    cfg.scale = -cfg.scale; saveCfg();
+    ev(F("CALIBRATED")); oFloat(cfg.scale, 3); oEnd();
+    sendOk(c); return;
+  }
   if (!strcmp(c, "MOVE")) {          // MOVE <mm> [mm/s]  (+ = tighten)
     if (n < 2) { sendErr(c, F("usage: MOVE <mm> [mm/s]")); return; }
     if (!motorEnabled) { sendErr(c, F("motor off, send ON")); return; }
@@ -765,6 +785,21 @@ static void handleCommand(char* line) {
     if (n < 2 || a1 <= 0 || a1 > 200) { sendErr(c, F("rate 0..200 N/s")); return; }
     spTarget = cfg.fmax + 1.0f; spRate = a1; spCur = force; holdI = 0;
     beginTest(); mode = M_RAMPF; sendOk(c); return;
+  }
+  if (!strcmp(c, "INCR")) {          // INCR <dN> [N/s]  change tension by dN from now, then stop
+    if (!needReady(c) || !needCal(c)) return;
+    if (mode != M_IDLE) { sendErr(c, F("test running, STOP first")); return; }
+    if (n < 2 || fabs(a1) < 1) { sendErr(c, F("usage: INCR <dN, |dN| >= 1> [N/s]")); return; }
+    float t = force + a1;
+    if (t < 1 || t > cfg.fmax) { sendErr(c, F("target out of range (1..fmax)")); return; }
+    float r = n > 2 ? a2 : 20.0f;
+    if (r <= 0 || r > 200) { sendErr(c, F("rate 0..200 N/s")); return; }
+    incTarget = t; incDir = (a1 > 0) ? 1 : -1;
+    spTarget = (incDir > 0) ? cfg.fmax + 1.0f : 0.0f;   // run past the target; stop on reaching it
+    spRate = r; spCur = force; holdI = 0;
+    beginTest(); mode = M_INCR;
+    ev(F("INCR")); oFloat(force, 2); oFloat(incTarget, 2); oEnd();
+    sendOk(c); return;
   }
   if (!strcmp(c, "CYCLE")) {         // CYCLE <lo N> <hi N> <mm/min> <count, 0=inf> [dwell s]
     if (!needReady(c) || !needCal(c)) return;
