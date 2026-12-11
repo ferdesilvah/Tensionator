@@ -39,6 +39,7 @@ class SimDevice:
         self.move_to = 0.0
         self.cy = None
         self.broken = False
+        self.torn_ms: int | None = None   # RAMP: when the rope snapped
         self._emit("E", f"{self._ms()},BOOT,sim,0,1")
 
     # ---- serial.Serial-like API ------------------------------------------------
@@ -101,9 +102,18 @@ class SimDevice:
             self.creep += 2e-4 * dt * f / 100.0   # crude creep
         if f > self.break_at and not self.broken:
             self.broken = True
-            self._emit("E", f"{self._ms()},BREAK,{self.mode},{f:.2f},{self.pos:.4f},0.00")
-            self._end("BREAK", f)
+            self.peak = f
+            if self.mode == "RAMP":              # like the firmware: ramps end once the rope
+                self.torn_ms = self._ms()        # has read ~0 N for 2 s, not at the drop
+            else:
+                self._emit("E", f"{self._ms()},BREAK,{self.mode},{f:.2f},{self.pos:.4f},0.00")
+                self._end("BREAK", f)
             f = self._force()
+        if self.torn_ms is not None and (self.mode != "RAMP" or self._ms() - self.torn_ms >= 2000):
+            if self.mode == "RAMP":
+                self._emit("E", f"{self._ms()},BREAK,RAMP,{self.peak:.2f},{self.pos:.4f},{f:.2f}")
+                self._end("BREAK", self.peak)
+            self.torn_ms = None
         if f > 1200 and self.fault == "NONE":
             self.fault = "OVERFORCE"
             self._emit("E", f"{self._ms()},FAULT,OVERFORCE,{self.mode},{f:.2f},{self.pos:.4f}")
@@ -164,6 +174,10 @@ class SimDevice:
             return
         c, a = tok[0], [float(x) for x in tok[1:] if _isnum(x)]
         f = self._force()
+        starts = {"HOLD": 1, "RAMP": 1, "INCR": 1, "CYCLE": 4}   # min args; tests start from IDLE
+        if c in starts and len(a) >= starts[c] and self.mode == "IDLE":
+            ms = self._ms()                      # like the firmware: test start = OLED timer zero
+            self._emit("E", f"{ms},RUN,{c},{ms}")
         if c in ("STOP", "ESTOP", "OFF"):
             if self.mode != "IDLE":
                 self._end("STOPPED")
@@ -185,12 +199,22 @@ class SimDevice:
             self.cy = dict(lo=a[0], hi=a[1], v=a[2] / 60.0, n=int(a[3]), up=True, pk=f, vl=f, done=0)
         elif c == "ZERO":
             self.pos = 0.0
+        elif c == "TRESET":
+            if self.mode in ("HOLD", "RAMP", "RAMPF", "INCR", "CYCLE"):   # mid-test: new zero
+                ms = self._ms()
+                self._emit("E", f"{ms},RUN,{self.mode},{ms}")
         elif c == "GET":
             for k, v in (("fw", "sim"), ("hardfmax", "1200.0"), ("fmax", "1100.0"), ("hz", "10.0"),
-                         ("dirinv", str(getattr(self, "dirinv", 0)))):
+                         ("dirinv", str(getattr(self, "dirinv", 0))),
+                         ("reff", f"{getattr(self, 'reff', 11.6395):.4f}")):
                 self._emit("P", f"{k},{v}")
         elif c == "SET" and len(tok) >= 3 and tok[1] == "DIRINV":
             self.dirinv = 1 if _isnum(tok[2]) and float(tok[2]) else 0
+        elif c == "SET" and len(tok) >= 3 and tok[1] == "REFF":
+            if not (_isnum(tok[2]) and 5 <= float(tok[2]) <= 50) or self.mode != "IDLE":
+                self._emit("X", "SET,bad key/value or not idle")   # like the firmware
+                return
+            self.reff = float(tok[2])
         elif c == "TARE":
             self._emit("K", c)
             self._emit("E", f"{self._ms()},TARED,0")

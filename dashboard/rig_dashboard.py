@@ -39,6 +39,161 @@ STALL_PING_S = 2.0       # no data this long -> send PING
 STALL_RECONNECT_S = 5.0  # no data this long -> close and reopen the port
 TEST_MODES = {"HOLD", "RAMP", "RAMPF", "CYCLE", "INCR"}
 UNLOADED_MAX_N = 5.0     # |force| above this when zeroing position counts as "loaded"
+DRUM_DIAMETER_MM = 22.479               # bare capstan drum, from CAD
+DRUM_RADIUS_MM = DRUM_DIAMETER_MM / 2   # 11.2395 mm
+ROPE_DIA_RANGE_MM = (0.1, 5.0)          # sanity limits for the rope-size entry
+
+
+def reff_for_rope(rope_dia_mm: float) -> float:
+    """Rope-centreline winding radius (firmware `reff`) for one layer of rope on the drum."""
+    lo, hi = ROPE_DIA_RANGE_MM
+    if not lo <= rope_dia_mm <= hi:
+        raise ValueError(f"rope diameter must be {lo:g}–{hi:g} mm")
+    return DRUM_RADIUS_MM + rope_dia_mm / 2
+
+
+class Tooltip:
+    """Small help box shown while the pointer rests on a widget."""
+
+    DELAY_MS = 500
+
+    def __init__(self, widget: tk.Widget, text: str):
+        self.widget, self.text = widget, text
+        self.tip: tk.Toplevel | None = None
+        self.job: str | None = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _e=None) -> None:
+        self._cancel()
+        self.job = self.widget.after(self.DELAY_MS, self._show)
+
+    def _cancel(self) -> None:
+        if self.job is not None:
+            self.widget.after_cancel(self.job)
+            self.job = None
+
+    def _show(self) -> None:
+        self.job = None
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tk.Label(tw, text=self.text, justify="left", background="#ffffe0", relief="solid",
+                 borderwidth=1, wraplength=340, font=("Segoe UI", 9), padx=6, pady=4).pack()
+
+    def _hide(self, _e=None) -> None:
+        self._cancel()
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+
+
+class TabTooltip(Tooltip):
+    """Tooltip for ttk.Notebook tabs: shows texts[i] while the pointer rests on tab i."""
+
+    def __init__(self, nb: ttk.Notebook, texts: list[str]):
+        super().__init__(nb, "")
+        self.texts = texts
+        self.tab: int | None = None
+        nb.bind("<Motion>", self._motion, add="+")
+
+    def _tab_at(self, x: int, y: int) -> int | None:
+        nb = self.widget
+        if not nb.identify(x, y) or nb.identify(x, y) == "client":
+            return None
+        try:
+            i = nb.index(f"@{x},{y}")
+        except tk.TclError:
+            return None
+        return i if isinstance(i, int) and 0 <= i < len(self.texts) else None
+
+    def _schedule(self, e=None) -> None:     # <Enter>: wait for <Motion> to pick the tab
+        if e is not None:
+            self._motion(e)
+
+    def _motion(self, e) -> None:
+        i = self._tab_at(e.x, e.y)
+        if i == self.tab:
+            return
+        self._hide()
+        self.tab = i
+        if i is not None:
+            self.text = self.texts[i]
+            self.job = self.widget.after(self.DELAY_MS, self._show)
+
+    def _show(self) -> None:
+        super()._show()
+        if self.tip is not None:             # below the tab strip, not the whole notebook
+            x = self.widget.winfo_pointerx() + 12
+            y = self.widget.winfo_rooty() + 30
+            self.tip.wm_geometry(f"+{x}+{y}")
+
+    def _hide(self, _e=None) -> None:
+        super()._hide()
+        if _e is not None and _e.type == tk.EventType.Leave:
+            self.tab = None
+
+
+TAB_HELP = [
+    "Hold — creep test\n"
+    "Use it to: keep the rope at one constant tension for minutes to hours.\n"
+    "End goal: line travel vs. time at a fixed load — how fast the rope (and its "
+    "termination) creeps, and whether it survives sustained load.",
+
+    "Step — manual force steps\n"
+    "Use it to: change the tension by a set amount and then let go, e.g. pretensioning "
+    "or walking up through load levels by hand.\n"
+    "End goal: force vs. travel at chosen load points, and how much the force relaxes "
+    "after each step while the motor holds still.",
+
+    "Ramp — pull until torn\n"
+    "Use it to: load the rope continuously until it is torn apart (or reaches fmax), at "
+    "either a constant displacement rate or a constant force rate. Knot slips do not end "
+    "the test; they are logged as SLIP events and the pull continues.\n"
+    "End goal: breaking load, travel at break, the force–displacement curve (stiffness), "
+    "and when and how far the termination slipped on the way.",
+
+    "Cycle — fatigue test\n"
+    "Use it to: load and unload the rope repeatedly between a low and a high force.\n"
+    "End goal: cycles to failure, and how stretch and stiffness change from cycle to cycle "
+    "(permanent elongation building up).",
+
+    "Setup — prepare the rig (not a test)\n"
+    "Use it to: jog the rope, zero position, tare and calibrate the load cell, fix force or "
+    "motor direction, set the rope size and other parameters, or run without the load cell.\n"
+    "End goal: a calibrated, correctly configured rig, so the test data can be trusted.",
+]
+
+MODE_HELP = {
+    "hold": "HOLD — creep test at constant tension.\n"
+            "Ramps the tension to the setpoint at the approach rate, then keeps adjusting the "
+            "motor to hold that force while the rope creeps. Pressing again during a hold changes "
+            "the setpoint (and restarts the duration timer) without restarting the test. Stops on STOP, on break, or when the PC's "
+            "duration timer runs out. If the board resets mid-hold, it resumes on its own.",
+    "step_add": "INCR — force step up.\n"
+                "Raises the tension by the set amount from wherever it is now, at the set rate, "
+                "then stops. The motor holds its position afterwards, so the force will drift "
+                "down as the rope creeps.",
+    "step_remove": "INCR — force step down.\n"
+                   "Lowers the tension by the set amount from wherever it is now, at the set rate, "
+                   "then stops and holds position.",
+    "ramp": "RAMP — constant displacement rate (pull until torn).\n"
+            "Winds rope in at a fixed mm/min regardless of force. Force drops from knot slip "
+            "are logged as SLIP and the pull continues. Ends when the force stays near zero "
+            "(below 10 N or 5 % of peak) for 2 s — the rope is torn — or at fmax or the "
+            "travel limit.",
+    "rampf": "RAMPF — constant force rate (pull until torn).\n"
+             "Raises the tension at a fixed N/s, adjusting motor speed as needed. After a knot "
+             "slip it winds in to catch up and carries on (logged as SLIP). Ends when the "
+             "force stays near zero for 2 s — the rope is torn — or at fmax or the travel limit.",
+    "cycle": "CYCLE — fatigue cycling between two forces.\n"
+             "Winds in at the set mm/min until the force reaches High, then unwinds until it falls "
+             "to Low; that is one cycle. Optionally pauses at each limit for the dwell time. Ends "
+             "after the cycle count (0 = run until stopped), on break, or if the rope goes slack.",
+}
 
 
 def iso_now(t: float) -> str:
@@ -57,6 +212,10 @@ class CsvLogger:
         self.rows = 0
         self.t_start = 0.0
         self._last_flush = self._last_sync = 0.0
+        # Latest device RUN event (test start, the OLED timer's zero), kept even while not
+        # recording: auto-record opens the files after the command is sent, so the RUN reply
+        # can arrive first. start() copies it into the new events file.
+        self.last_run: tuple[float, str] | None = None
 
     @property
     def active(self) -> bool:
@@ -76,6 +235,9 @@ class CsvLogger:
             self.t_start = time.time()
             for k, v in meta.items():
                 self.ew.writerow([iso_now(self.t_start), f"{self.t_start:.3f}", "META", f"{k}={v}"])
+            if self.last_run:
+                t, detail = self.last_run
+                self.ew.writerow([iso_now(t), f"{t:.3f}", "DEV", detail])
             self.rows = 0
             return self.path
 
@@ -91,6 +253,8 @@ class CsvLogger:
 
     def event(self, t: float, kind: str, detail: str) -> None:
         with self.lock:
+            if kind == "DEV" and detail.startswith("RUN,"):
+                self.last_run = (t, detail)
             if not self.ew:
                 return
             self.ew.writerow([iso_now(t), f"{t:.3f}", kind, detail])
@@ -443,7 +607,9 @@ class App:
         self.h_sp = self._entry(h, "Setpoint (N)", "500", 0)
         self.h_rate = self._entry(h, "Approach rate (N/s)", "20", 1)
         self.h_dur = self._entry(h, "Duration (min, 0 = ∞)", "60", 2)
-        ttk.Button(h, text="Start / update hold", command=self._start_hold).grid(row=3, column=0, columnspan=2, sticky="ew", pady=4)
+        bh = ttk.Button(h, text="Start / update hold", command=self._start_hold)
+        bh.grid(row=3, column=0, columnspan=2, sticky="ew", pady=4)
+        Tooltip(bh, MODE_HELP["hold"])
         ttk.Label(h, text="Duration is timed by this PC. If the PC or link\n"
                           "drops, the rig keeps holding until STOP.", foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w")
 
@@ -454,8 +620,12 @@ class App:
         self.st_rate = self._entry(st, "Rate (N/s)", "20", 1)
         sb = ttk.Frame(st)
         sb.grid(row=2, column=0, columnspan=2, sticky="ew", pady=4)
-        ttk.Button(sb, text="Add force", command=lambda: self._start_step(+1)).pack(side="left", expand=True, fill="x")
-        ttk.Button(sb, text="Remove force", command=lambda: self._start_step(-1)).pack(side="left", expand=True, fill="x")
+        b_add = ttk.Button(sb, text="Add force", command=lambda: self._start_step(+1))
+        b_add.pack(side="left", expand=True, fill="x")
+        Tooltip(b_add, MODE_HELP["step_add"])
+        b_rem = ttk.Button(sb, text="Remove force", command=lambda: self._start_step(-1))
+        b_rem.pack(side="left", expand=True, fill="x")
+        Tooltip(b_rem, MODE_HELP["step_remove"])
         ttk.Label(st, text="Changes the tension by this amount from where\n"
                            "it is now, then stops (motor holds position;\n"
                            "force will drift with creep).", foreground="#666").grid(row=3, column=0, columnspan=2, sticky="w")
@@ -464,10 +634,14 @@ class App:
         r = ttk.Frame(nb, padding=6)
         nb.add(r, text="Ramp")
         self.r_rate = self._entry(r, "Displacement rate (mm/min)", "50", 0)
-        ttk.Button(r, text="Start displacement ramp", command=self._start_ramp).grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        br = ttk.Button(r, text="Start displacement ramp", command=self._start_ramp)
+        br.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        Tooltip(br, MODE_HELP["ramp"])
         self.rf_rate = self._entry(r, "Force rate (N/s)", "10", 2)
-        ttk.Button(r, text="Start force-rate ramp", command=self._start_rampf).grid(row=3, column=0, columnspan=2, sticky="ew", pady=4)
-        ttk.Label(r, text="Ends on break (drop below brkdrop × peak)\nor at fmax.", foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w")
+        brf = ttk.Button(r, text="Start force-rate ramp", command=self._start_rampf)
+        brf.grid(row=3, column=0, columnspan=2, sticky="ew", pady=4)
+        Tooltip(brf, MODE_HELP["rampf"])
+        ttk.Label(r, text="Pulls through knot slips (logged as SLIP).\nEnds when the rope is torn (≈0 N for 2 s),\nat fmax, or at the travel limit.", foreground="#666").grid(row=4, column=0, columnspan=2, sticky="w")
 
         # --- cycle
         c = ttk.Frame(nb, padding=6)
@@ -477,7 +651,9 @@ class App:
         self.c_rate = self._entry(c, "Rate (mm/min)", "60", 2)
         self.c_n = self._entry(c, "Cycles (0 = ∞)", "100", 3)
         self.c_dwell = self._entry(c, "Dwell at limits (s)", "0", 4)
-        ttk.Button(c, text="Start cycling", command=self._start_cycle).grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
+        bc = ttk.Button(c, text="Start cycling", command=self._start_cycle)
+        bc.grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
+        Tooltip(bc, MODE_HELP["cycle"])
 
         # --- setup
         s = ttk.Frame(nb, padding=6)
@@ -497,6 +673,7 @@ class App:
         ff.grid(row=7, column=0, columnspan=2, sticky="ew")
         ttk.Button(ff, text="Flip force sign", command=self._flipcal).pack(side="left", expand=True, fill="x")
         ttk.Button(ff, text="Flip motor direction", command=self._flipdir).pack(side="left", expand=True, fill="x")
+        ttk.Button(ff, text="Reset run timer", command=lambda: self._send("TRESET")).pack(side="left", expand=True, fill="x")
         ttk.Separator(s).grid(row=8, column=0, columnspan=2, sticky="ew", pady=6)
         ttk.Label(s, text="Parameter").grid(row=9, column=0, sticky="w")
         self.p_key = ttk.Combobox(s, width=9, values=["fmax", "kp", "ki", "vhold", "vload", "accel", "travel",
@@ -513,6 +690,16 @@ class App:
         bm.grid(row=13, column=0, columnspan=2, sticky="ew")
         ttk.Button(bm, text="Bench mode (no load cell)…", command=self._bench_on).pack(side="left", expand=True, fill="x")
         ttk.Button(bm, text="Exit bench mode", command=lambda: self._send("NOCELL 0")).pack(side="left", expand=True, fill="x")
+        assert nb.index("end") == len(TAB_HELP), "TAB_HELP must have one entry per tab"
+        TabTooltip(nb, TAB_HELP)
+        ttk.Separator(s).grid(row=14, column=0, columnspan=2, sticky="ew", pady=6)
+        self.rope_dia = self._entry(s, "Dyneema diameter (mm)", "0.8", 15)
+        self.rope_info = ttk.Label(s, foreground="#666")
+        self.rope_info.grid(row=16, column=0, columnspan=2, sticky="w")
+        self.rope_dia.trace_add("write", lambda *_: self._update_rope_info())
+        self._update_rope_info()
+        ttk.Button(s, text="Set rope size (reff) and save", command=self._set_rope).grid(
+            row=17, column=0, columnspan=2, sticky="ew")
 
         # --- logging
         lg = ttk.LabelFrame(left, text="Logging", padding=4)
@@ -736,6 +923,34 @@ class App:
                 self._send("SAVE")
                 self._send("GET")
 
+    def _update_rope_info(self) -> None:
+        try:
+            r = reff_for_rope(float(self.rope_dia.get()))
+            txt = f"drum r {DRUM_RADIUS_MM:.4f} mm → reff {r:.4f} mm"
+        except ValueError:
+            txt = f"drum r {DRUM_RADIUS_MM:.4f} mm → reff ?"
+        cur = self.params.get("reff")
+        self.rope_info.configure(text=txt + (f"  (rig now: {cur})" if cur is not None else ""))
+
+    def _set_rope(self) -> None:
+        d = self._num(self.rope_dia, "Dyneema diameter")
+        if d is None:
+            return
+        try:
+            r = reff_for_rope(d)
+        except ValueError as e:
+            messagebox.showerror("Rope size", str(e))
+            return
+        if self.last is not None and self.last.mode != "IDLE":
+            messagebox.showerror("Rope size", f"The rig is in {self.last.mode}. Stop it first — reff can only change while idle.")
+            return
+        if messagebox.askyesno("Rope size", f"Set reff = {r:.4f} mm\n"
+                                            f"(drum r {DRUM_RADIUS_MM:.4f} + {d:g} / 2)\n"
+                                            "and save it to the board?"):
+            if self._send(f"SET reff {r:.4f}"):
+                self._send("SAVE")
+                self._send("GET")
+
     def _set_param(self) -> None:
         k, v = self.p_key.get().strip(), self.p_val.get().strip()
         if k and v:
@@ -854,6 +1069,8 @@ class App:
             k, v = payload
             self.params[k] = v
             self._log(f"  {k} = {v}")
+            if k == "reff":
+                self._update_rope_info()
         elif kind == "sent":
             pass
         elif kind == "log":

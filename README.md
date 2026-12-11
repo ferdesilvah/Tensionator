@@ -64,7 +64,7 @@ With the **rope off the drum** (or slack with its end free):
    moves are allowed, and there is **no force protection**.
 2. **Direction:** Move `20` mm, Speed `2` mm/s → **Tighten**. The drum must turn the way that
    winds rope *onto* it. If it turns the other way, send `SET dirinv 1` in the console, then `SAVE`.
-3. **Distance:** **Zero pos**, then Move `70.686` mm (one drum revolution at r = 11.25 mm) →
+3. **Distance:** **Zero pos**, then Move `73.133` mm (one drum revolution at reff = 11.6395 mm) →
    **Tighten**. A tape mark on the drum should return to its start. If it doesn't, check that the
    DM542T is set to 1600 pulses/rev.
 4. **Stop and enable:** start a long move and press **STOP**. Then try **Motor OFF…**: the drum
@@ -84,7 +84,9 @@ With the **rope off the drum** (or slack with its end free):
 
 ### 3.3 Geometry and tuning
 1. **Effective radius:** line travel per step depends on the rope **centreline** radius,
-   11.25 mm + rope diameter / 2. Set it with `SET reff 12.25` (for a 2 mm rope), then `SAVE`.
+   drum radius 11.2395 mm (22.479 mm dia, from CAD) + rope diameter / 2. In the dashboard,
+   **Setup → Dyneema diameter (mm) → Set rope size (reff) and save** does this for you
+   (0.8 mm Dyneema → `reff` = 11.6395 mm, also the firmware default). By hand: `SET reff 11.6395`, then `SAVE`.
    For accurate absolute travel, measure one known move and adjust `reff` to match.
 2. **Hold gain:** run `HOLD 100` and watch the force trace. If it oscillates, lower `kp`; if it
    is sluggish, raise it (default `kp = 0.005 (mm/s)/N`). Then `SAVE`.
@@ -96,8 +98,8 @@ With the **rope off the drum** (or slack with its end free):
 | Test | Dashboard tab | Firmware command |
 |---|---|---|
 | Creep (constant tension) | **Hold**: setpoint, approach rate, duration | `HOLD <N> [N/s]` |
-| Tensile to break, constant displacement rate | **Ramp** | `RAMP <mm/min>` (≤ 120) |
-| Tensile to break, constant force rate | **Ramp** | `RAMPF <N/s>` |
+| Tensile to break (until torn), constant displacement rate | **Ramp** | `RAMP <mm/min>` (≤ 120) |
+| Tensile to break (until torn), constant force rate | **Ramp** | `RAMPF <N/s>` |
 | Add (or remove) a set amount of force, then stop | Console | `INCR <ΔN> [N/s]` |
 | Cyclic between force limits | **Cycle** | `CYCLE <lo> <hi> <mm/min> <count> [dwell_s]` |
 | Jog / unload | **Setup**: Tighten / Loosen | `MOVE <mm> [mm/s]` (+ = tighten) |
@@ -159,10 +161,22 @@ it, or press RESET at the right moment, to upload).
 | D4 | DM542T PUL+ | step pulses from a 20 kHz timer interrupt (max about 8.8 mm/s of line) |
 | D5 | DM542T DIR+ | |
 | D6 | DM542T ENA+ | HIGH = motor de-energised |
-| GND | PUL−, DIR−, ENA−, HX711 GND | |
+| GND | PUL−, DIR−, ENA−, HX711 GND, OLED GND | |
+| A4 | OLED SDA | optional run-timer display (SSD1306, I2C address 0x3C) |
+| A5 | OLED SCL | |
+| 5V | OLED VCC | |
+
+**Run-timer OLED (optional):** a 0.91" 128×32 SSD1306 I2C module shows the time since the
+current test started (`MM:SS.t`, then `H:MM:SS` after an hour). Put it in the camera's view to
+line video up with the data. It starts when `RAMP`, `RAMPF`, `INCR`, `CYCLE` or a new `HOLD`
+starts (and restarts from zero if a HOLD resumes after a reset), and it freezes when the test
+ends. It runs on the same clock as the `ms` field of the data lines, and the `RUN` event
+records the start time `t0`, so a sample's run time is `ms − t0`. For a 128×64 module, set
+`OLED_H 64` in the sketch (and `OLED_ADDR 0x3D` if that is its address). The rig runs normally
+without the display; a missing display is retried every 2 s, and `GET` → `oled` shows `OK` or `NONE`.
 
 Drive train: StepperOnline 23HS30-2904S-EGS50 (NEMA 23, 50:1 planetary), DM542T at 1600
-pulses/rev on 36 V. That gives 0.884 µm of line per microstep at r = 11.25 mm.
+pulses/rev on 36 V. That gives 0.914 µm of line per microstep at reff = 11.6395 mm.
 
 ---
 
@@ -180,7 +194,7 @@ dashboard always adds it). Commands are case-insensitive.
 | Line | Fields |
 |---|---|
 | `D` | `ms, seq, force_N, raw, pos_mm, vel_mm_s, mode, setpoint_N, fault`, one per load-cell sample (÷ `stream`), or a 10 Hz heartbeat with `force = nan` while the load cell is silent |
-| `E` | `ms, NAME, …`: `BOOT version,reset_cause,cal_valid` · `BREAK mode,peak,peak_pos,force` · `END mode,reason,peak,peak_pos` · `FAULT code,mode,force,pos` · `CYCLE n,peak,valley,pos` · `INCR start_force,target` · `TARED` · `CALIBRATED` · `CALFAIL` · `RESUME` · `NORESUME` · `NOCELL` |
+| `E` | `ms, NAME, …`: `BOOT version,reset_cause,cal_valid` · `BREAK mode,peak,peak_pos,force` · `SLIP mode,local_peak,force,pos` (ramps only) · `END mode,reason,peak,peak_pos` · `FAULT code,mode,force,pos` · `CYCLE n,peak,valley,pos` · `INCR start_force,target` · `TARED` · `CALIBRATED` · `CALFAIL` · `RESUME` · `NORESUME` · `NOCELL` · `RUN mode,t0_ms` (test started; the OLED timer's zero) · `OLED OK\|LOST` |
 | `K` | `CMD`: command accepted |
 | `X` | `CMD, reason`: command rejected |
 | `P` | `key, value`: reply to `GET` |
@@ -190,7 +204,7 @@ dashboard always adds it). Commands are case-insensitive.
 | Command | Meaning |
 |---|---|
 | `HOLD <N> [N/s]` | Constant-tension hold. Re-issue to change the target. Runs until `STOP`. |
-| `RAMP <mm/min>` / `RAMPF <N/s>` | Ramp to break or `fmax` |
+| `RAMP <mm/min>` / `RAMPF <N/s>` | Ramp until the rope is torn, or `fmax` |
 | `INCR <ΔN> [N/s]` | Change the tension by ΔN from its present value (negative = remove) at the given rate (default 20 N/s), then stop and hold position. Ends with `END INCR DONE`. |
 | `CYCLE <lo> <hi> <mm/min> <count> [dwell_s]` | Cycle between force limits (count 0 = run indefinitely) |
 | `MOVE <mm> [mm/s]` | Relative move, + = tighten (≤ 8 mm/s) |
@@ -200,13 +214,18 @@ dashboard always adds it). Commands are case-insensitive.
 | `NOCELL 1` / `NOCELL 0` | Bench mode without a load cell (MOVE only) / back to normal |
 | `TARE` · `CAL <N>` · `ZERO` | Zero force · span calibration · zero position |
 | `FLIPCAL` | Reverse the sign of the stored calibration and save it (idle only) |
+| `TRESET` | Zero the OLED run timer. During a test it counts again from now and sends a new `RUN` event (new `t0`); while idle it shows `00:00.0` until the next test. Dashboard: Setup → Reset run timer |
 | `SET <key> <value>` | `fmax kp ki vhold vload accel travel brkdrop brkmin reff dirinv stream` |
 | `GET` · `SAVE` · `DEFAULTS` · `PING` | List parameters · store them on the board · restore defaults (keeps calibration) · liveness check |
 
-**Break detection:** a break is declared when force drops below `(1 − brkdrop) × peak` (default:
-a 50 % drop) after the peak exceeded `brkmin` (50 N). In HOLD the reference is
+**Break detection:** in **RAMP / RAMPF** the test runs until the rope is *torn*: after the peak
+exceeded `brkmin` (50 N), force must stay below max(10 N, 5 % of peak) continuously for 2 s.
+A drop below `(1 − brkdrop) × local peak` (default: a 50 % drop) is only logged as `SLIP`
+(typically a knot slipping) and the pull continues. In HOLD and INCR (Step) a break is declared
+as soon as force drops below `(1 − brkdrop) × peak`; in HOLD the reference is
 min(peak, setpoint). In CYCLE it applies within each loading stroke; a rupture at the bottom of
-a cycle shows up as `STALL` or a travel fault. If knot slip events cause false triggers, tune `brkdrop`.
+a cycle shows up as `STALL` or a travel fault. If knot slip events cause false triggers in
+HOLD / Step / Cycle, tune `brkdrop`.
 
 ---
 
@@ -217,7 +236,9 @@ The dashboard writes to `dashboard/data/` (git-ignored):
 - `<timestamp>_<tag>_<test>.csv`: one row per sample with host UTC time, device ms, sequence
   number, force, raw ADC counts, line travel, velocity, mode, setpoint and fault.
 - `…_events.csv`: link drops and reconnects, every command sent, device events (breaks, cycles,
-  faults, reboots) and the parameters in force at the start.
+  faults, reboots) and the parameters in force at the start. It also holds the latest `RUN`
+  event (`RUN,<mode>,<t0_ms>`), even when recording started just after the test did. The OLED
+  timer reading for any sample is `(dev_ms − t0_ms) / 1000` s.
 
 The serial thread writes the CSV directly, so a busy or frozen GUI cannot lose data. Files are
 flushed every second and fsync'd every 10 s. Gaps show up as missing sequence numbers ("missed

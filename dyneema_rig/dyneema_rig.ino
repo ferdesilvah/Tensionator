@@ -6,7 +6,8 @@
  *   D3  HX711 SCK  PD3          D6  ENA+  (HIGH = motor de-energised)  PD6
  *   D4  PUL+  (DM542T)  PD4
  *   Signal minus terminals -> Arduino GND. DM542T 1600 pulse/rev, 50:1 gearbox,
- *   drum r = 11.25 mm (set the *rope centreline* radius with `SET reff`).
+ *   drum r = 11.2395 mm (CAD: 22.479 mm dia). `reff` is the *rope centreline* radius,
+ *   drum r + rope dia / 2; default assumes 0.8 mm Dyneema. Change with `SET reff`.
  *   Board: arduino:avr:nano (new / Optiboot bootloader). Timer1 is used for stepping.
  *
  * Design notes
@@ -42,10 +43,12 @@
 #include "rig_types.h"
 
 // ----------------------------------------------------------------- constants
-#define FW_VERSION "1.2.3-nano"
+#define FW_VERSION "1.4.0-nano"
 
 static const float HARD_FMAX_N     = 1200.0f;  // absolute cutoff — compile-time only
 static const float STEPS_PER_REV   = 1600.0f * 50.0f; // driver microsteps * gearbox
+static const float DRUM_RADIUS_MM  = 22.479f / 2.0f;  // bare drum surface, from CAD
+static const float DEFAULT_ROPE_MM = 0.8f;            // rope dia assumed by the default reff
 static const uint32_t ISR_HZ       = 20000UL;  // step ISR rate (max step rate = ISR_HZ/2)
 static const float MAX_SPS         = 9990.0f;  // must stay < ISR_HZ/2
 static const float PHASE_PER_SPS   = 4294967296.0f / (float)ISR_HZ;
@@ -53,6 +56,12 @@ static const uint16_t HX_TIMEOUT_MS = 500;     // no sample for this long -> fau
 static const float LOADED_N        = 100.0f;   // above this, tightening speed <= vload
 static const float NEG_FAULT_N     = -50.0f;   // force below this while active -> fault
 static const uint8_t AVG_SAMPLES   = 20;       // samples averaged by TARE / CAL
+// Ramps run until the rope is torn, not to the first force drop (a slipping knot drops
+// the force too, then reloads as the line keeps winding). Torn = force below
+// max(TORN_MIN_N, TORN_FRAC * peak) continuously for TORN_MS.
+static const float TORN_MIN_N      = 10.0f;
+static const float TORN_FRAC       = 0.05f;
+static const uint16_t TORN_MS      = 2000;
 
 // Pins. Arduino numbers for pinMode; port-D bit numbers for fast access (Nano D0-D7 = PD0-PD7).
 #define HX_DT_PIN 2
@@ -107,7 +116,7 @@ Config cfg;
 
 static void cfgDefaults() {
   cfg.magic = CFG_MAGIC; cfg.ver = CFG_VER; cfg.calValid = 0;
-  cfg.offset = 0; cfg.scale = 2000.0f; cfg.reff = 11.25f; cfg.dirInv = 0;
+  cfg.offset = 0; cfg.scale = 2000.0f; cfg.reff = DRUM_RADIUS_MM + DEFAULT_ROPE_MM / 2.0f; cfg.dirInv = 0;
   cfg.streamDiv = 1; cfg.fmax = 1100.0f;
   cfg.kp = 0.005f; cfg.ki = 0.0f; cfg.vhold = 2.0f; cfg.vload = 2.0f;
   cfg.accel = 20.0f; cfg.maxTravel = 150.0f; cfg.brkDrop = 0.5f; cfg.brkMin = 50.0f;
@@ -249,6 +258,9 @@ static float sampleHz = 0;
 static int32_t testStartPos = 0;     // travel limit reference
 static float peakF = 0;              // break detection
 static float peakPosMm = 0;
+static float slipRef = 0;           // ramps: highest force since the last SLIP event
+static bool tornTiming = false;     // ramps: force is below the torn floor ...
+static uint32_t tornT0 = 0;         // ... since this time
 
 // MOVE
 static int32_t moveTarget = 0;
@@ -332,6 +344,185 @@ static void sendErr(const char* cmd, const __FlashStringHelper* why) {
   oBegin('X'); oStr(cmd); oStrP(why); oEnd();
 }
 
+// ----------------------------------------------------------------- run timer on an SSD1306 OLED
+// Shows the time since the current test started, for lining video up with the data. It runs
+// on the same millis() clock as the `ms` field of D lines, and the RUN event carries t0, so
+// run time of any sample = ms - t0, the number on the screen. The timer starts in beginTest()
+// (RAMP, RAMPF, INCR, CYCLE, a fresh HOLD, a resumed HOLD) and freezes when the test ends.
+//
+// No display library and no frame buffer (RAM is tight): a polled TWI driver streams the
+// frame in short chunks, one per loop() pass, so a redraw never blocks the loop for more than
+// ~0.5 ms. Every wait has a timeout; a missing or failing display is retried every 2 s and
+// can never stall control or trip the watchdog.
+#define OLED_ADDR 0x3C          // 7-bit address (0x3D on some modules)
+#define OLED_H    32            // 32 for 0.91" 128x32 modules, 64 for 0.96" 128x64
+static const uint8_t  OLED_W = 128;
+static const uint16_t OLED_BYTES = (uint16_t)OLED_W * (OLED_H / 8);
+static const uint8_t  OLED_CHUNK = 16;            // data bytes per I2C transaction
+static const uint8_t  FONT_XS = 3;                // horizontal scale of the 5x7 font
+static const uint8_t  FONT_YS = (OLED_H - 4) / 7; // vertical scale: 4 (128x32) or 8 (128x64)
+static const uint8_t  FONT_Y0 = (OLED_H - 7 * FONT_YS) / 2;
+
+// 5x7 glyphs, one byte per column, bit 0 = top row. Digits 0-9, then ':' and '.' (2 columns).
+static const uint8_t FONT_DIG[10][5] PROGMEM = {
+  {0x3E,0x41,0x41,0x41,0x3E}, {0x00,0x42,0x7F,0x40,0x00}, {0x42,0x61,0x51,0x49,0x46},
+  {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
+  {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03}, {0x36,0x49,0x49,0x49,0x36},
+  {0x06,0x49,0x49,0x29,0x1E}};
+static const uint8_t FONT_COLON[2] PROGMEM = {0x36, 0x36};
+static const uint8_t FONT_DOT[2]   PROGMEM = {0x60, 0x60};
+
+static bool     runActive = false;
+static uint32_t runT0 = 0;          // millis() at test start
+static uint32_t runFrozenMs = 0;    // elapsed time shown while no test runs
+static bool     oledOk = false;
+static uint32_t oledRetryMs = 0;
+static uint16_t oledPos = OLED_BYTES;   // next frame byte to send; OLED_BYTES = frame done
+static bool     oledDirty = true;       // redraw requested
+static uint32_t oledNextMs = 0;         // when the shown text next changes (while running)
+static char     oledTxt[9];
+static uint8_t  oledX0 = 0;             // left edge of the centred text
+
+static bool twiWait() {
+  uint16_t t0 = (uint16_t)micros();
+  while (!(TWCR & _BV(TWINT))) if ((uint16_t)((uint16_t)micros() - t0) > 1000) return false;
+  return true;
+}
+static bool twiBegin(uint8_t ctrl) {     // START, address+W, control byte (0x00 cmd / 0x40 data)
+  TWCR = _BV(TWINT) | _BV(TWSTA) | _BV(TWEN);
+  if (!twiWait()) return false;
+  uint8_t st = TWSR & 0xF8;
+  if (st != 0x08 && st != 0x10) return false;
+  TWDR = OLED_ADDR << 1; TWCR = _BV(TWINT) | _BV(TWEN);
+  if (!twiWait() || (TWSR & 0xF8) != 0x18) return false;    // no ACK: no display
+  TWDR = ctrl; TWCR = _BV(TWINT) | _BV(TWEN);
+  return twiWait() && (TWSR & 0xF8) == 0x28;
+}
+static bool twiByte(uint8_t b) {
+  TWDR = b; TWCR = _BV(TWINT) | _BV(TWEN);
+  return twiWait() && (TWSR & 0xF8) == 0x28;
+}
+static bool twiEnd() {
+  TWCR = _BV(TWINT) | _BV(TWSTO) | _BV(TWEN);
+  uint16_t t0 = (uint16_t)micros();
+  while (TWCR & _BV(TWSTO)) if ((uint16_t)((uint16_t)micros() - t0) > 1000) return false;
+  return true;
+}
+
+static bool oledCmds(const uint8_t* list, uint8_t n) {   // list in PROGMEM
+  bool ok = twiBegin(0x00);
+  for (uint8_t i = 0; ok && i < n; i++) ok = twiByte(pgm_read_byte(list + i));
+  return twiEnd() && ok;
+}
+
+static const uint8_t OLED_INIT[] PROGMEM = {
+  0xAE, 0xD5, 0x80, 0xA8, OLED_H - 1, 0xD3, 0x00, 0x40, 0x8D, 0x14, 0x20, 0x00,
+  0xA1, 0xC8, 0xDA, (OLED_H == 32 ? 0x02 : 0x12), 0x81, 0x8F, 0xD9, 0xF1, 0xDB, 0x40,
+  0xA4, 0xA6, 0xAF};
+static const uint8_t OLED_WINDOW[] PROGMEM = {0x21, 0, OLED_W - 1, 0x22, 0, OLED_H / 8 - 1};
+
+static void oledFail() {
+  TWCR = 0;                                // release the bus; retried from oledTask()
+  if (oledOk) { ev(F("OLED")); oStr("LOST"); oEnd(); }
+  oledOk = false; oledRetryMs = millis(); oledPos = OLED_BYTES;
+}
+
+static bool oledInit() {
+  PORTC |= _BV(PC4) | _BV(PC5);            // weak pull-ups on SDA/SCL (modules have their own)
+  TWSR = 0; TWBR = (uint8_t)((F_CPU / 400000UL - 16) / 2);   // 400 kHz
+  TWCR = _BV(TWEN);
+  if (!oledCmds(OLED_INIT, sizeof OLED_INIT)) { TWCR = 0; return false; }
+  oledOk = true; oledDirty = true; oledPos = OLED_BYTES;
+  return true;
+}
+
+static uint8_t put2(char* s, uint8_t i, uint32_t v) { s[i] = '0' + v / 10; s[i + 1] = '0' + v % 10; return i + 2; }
+
+// "MM:SS.t" below an hour, then "H:MM:SS" / "HH:MM:SS" (capped at 99:59:59).
+static void fmtRunTime(uint32_t ms, char* s) {
+  uint8_t i = 0;
+  uint32_t sec = ms / 1000;
+  if (sec < 3600) {
+    i = put2(s, i, sec / 60); s[i++] = ':'; i = put2(s, i, sec % 60);
+    s[i++] = '.'; s[i++] = '0' + (ms % 1000) / 100;
+  } else {
+    if (sec > 359999UL) sec = 359999UL;
+    uint32_t h = sec / 3600;
+    if (h >= 10) s[i++] = '0' + h / 10;
+    s[i++] = '0' + h % 10; s[i++] = ':';
+    i = put2(s, i, (sec / 60) % 60); s[i++] = ':'; i = put2(s, i, sec % 60);
+  }
+  s[i] = 0;
+}
+
+static uint8_t glyphCols(char c) { return (c >= '0' && c <= '9') ? 5 : 2; }
+
+// Column x of the frame as a 7-bit font column (bit 0 = top glyph row).
+static uint8_t oledFontCol(uint8_t x) {
+  if (x < oledX0) return 0;
+  uint8_t gx = (x - oledX0) / FONT_XS;     // position in font columns
+  for (const char* p = oledTxt; *p; p++) {
+    uint8_t w = glyphCols(*p);
+    if (gx < w) {
+      if (*p >= '0' && *p <= '9') return pgm_read_byte(&FONT_DIG[*p - '0'][gx]);
+      return pgm_read_byte((*p == ':' ? FONT_COLON : FONT_DOT) + gx);
+    }
+    if (gx == w) return 0;                 // 1-column gap between glyphs
+    gx -= w + 1;
+  }
+  return 0;
+}
+
+static uint32_t runElapsedMs() { return runActive ? millis() - runT0 : runFrozenMs; }
+
+static void runStart(Mode m) {
+  runT0 = millis(); runActive = true; oledDirty = true;
+  ev(F("RUN")); oStr(MODE_NAMES[m]); oULong(runT0); oEnd();
+}
+static void runStop() {
+  if (!runActive) return;
+  runFrozenMs = millis() - runT0; runActive = false; oledDirty = true;
+}
+
+static void oledTask() {
+  uint32_t now = millis();
+  if (!oledOk) {
+    if (now - oledRetryMs >= 2000) {
+      oledRetryMs = now;
+      if (oledInit()) { ev(F("OLED")); oStr("OK"); oEnd(); }
+    }
+    return;
+  }
+  if (oledPos >= OLED_BYTES) {               // between frames: start one when the text changes
+    if (!oledDirty && !(runActive && (int32_t)(now - oledNextMs) >= 0)) return;
+    oledDirty = false;
+    uint32_t e = runElapsedMs();
+    fmtRunTime(e, oledTxt);
+    uint32_t stepMs = (e < 3600000UL) ? 100 : 1000;   // tenths, then whole seconds
+    oledNextMs = now + (stepMs - e % stepMs);
+    uint8_t w = 0;
+    for (const char* p = oledTxt; *p; p++) w += (glyphCols(*p) + 1) * FONT_XS;
+    w -= FONT_XS;                            // no gap after the last glyph
+    oledX0 = (OLED_W - w) / 2;
+    if (!oledCmds(OLED_WINDOW, sizeof OLED_WINDOW)) { oledFail(); return; }
+    oledPos = 0;
+    return;
+  }
+  bool ok = twiBegin(0x40);
+  for (uint8_t i = 0; ok && i < OLED_CHUNK; i++, oledPos++) {
+    uint8_t page = oledPos / OLED_W, x = oledPos % OLED_W;
+    uint8_t col = oledFontCol(x), b = 0;
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      uint8_t y = page * 8 + bit;
+      if (y < FONT_Y0) continue;
+      uint8_t gy = (y - FONT_Y0) / FONT_YS;
+      if (gy < 7 && (col >> gy) & 1) b |= _BV(bit);
+    }
+    ok = twiByte(b);
+  }
+  if (!twiEnd() || !ok) oledFail();
+}
+
 // ----------------------------------------------------------------- persistence helpers
 static void saveCfg() { EEPROM.put(CFG_ADDR, cfg); }
 static void setResume(bool active, float target, float rate) {
@@ -346,6 +537,7 @@ static void enterIdle(const __FlashStringHelper* reason) {
   if (mode == M_HOLD || mode == M_RAMPF) setResume(false, 0, 0);
   Mode prev = mode;
   mode = M_IDLE;
+  runStop();
   if (reason) {
     ev(F("END")); oStr(MODE_NAMES[prev]); oStrP(reason);
     oFloat(peakF, 2); oFloat(peakPosMm, 4); oEnd();
@@ -357,14 +549,17 @@ static void fault(Fault f) {
   if (mode == M_HOLD || mode == M_RAMPF) setResume(false, 0, 0);
   Mode prev = mode;
   mode = M_IDLE;
+  runStop();
   faultCode = f;
   ev(F("FAULT")); oStr(FAULT_NAMES[f]); oStr(MODE_NAMES[prev]);
   oFloat(force, 2); oFloat(readPos() / stepsPerMm(), 4); oEnd();
 }
 
-static void beginTest() {
+static void beginTest(Mode m) {
+  runStart(m);
   testStartPos = readPos();
   peakF = force; peakPosMm = testStartPos / stepsPerMm();
+  slipRef = force; tornTiming = false;
 }
 
 // ----------------------------------------------------------------- control, per load-cell sample
@@ -390,11 +585,33 @@ static void onSample(int32_t raw) {
   }
 
   // ---- peak tracking & break detection for force tests --------------------------
-  if (mode == M_RAMP || mode == M_RAMPF || mode == M_HOLD || mode == M_INCR) {
+  if (mode == M_RAMP || mode == M_RAMPF) {
+    // Ramps pull until the rope is torn. A drop of brkdrop from the local peak is only
+    // logged as SLIP (knot slip / partial failure); the test goes on.
     if (force > peakF) { peakF = force; peakPosMm = pos / spm; }
-    // Force-controlled modes compare against min(peak, setpoint) so that deliberately
-    // lowering a HOLD setpoint is not mistaken for a rupture.
-    float ref = (mode == M_RAMP) ? peakF : min(peakF, spCur);
+    if (force > slipRef) slipRef = force;
+    if (slipRef > cfg.brkMin && force < slipRef * (1.0f - cfg.brkDrop)) {
+      ev(F("SLIP")); oStr(MODE_NAMES[mode]); oFloat(slipRef, 2); oFloat(force, 2);
+      oFloat(pos / spm, 4); oEnd();
+      slipRef = force;
+    }
+    float floorN = max(TORN_MIN_N, TORN_FRAC * peakF);
+    if (peakF > cfg.brkMin && force < floorN) {
+      if (!tornTiming) { tornTiming = true; tornT0 = now; }
+      else if (now - tornT0 >= TORN_MS) {
+        hardStop();
+        ev(F("BREAK")); oStr(MODE_NAMES[mode]); oFloat(peakF, 2); oFloat(peakPosMm, 4);
+        oFloat(force, 2); oEnd();
+        enterIdle(F("BREAK"));
+      }
+    } else {
+      tornTiming = false;
+    }
+  } else if (mode == M_HOLD || mode == M_INCR) {
+    if (force > peakF) { peakF = force; peakPosMm = pos / spm; }
+    // Compare against min(peak, setpoint) so that deliberately lowering a HOLD setpoint
+    // is not mistaken for a rupture.
+    float ref = min(peakF, spCur);
     if (ref > cfg.brkMin && force < ref * (1.0f - cfg.brkDrop)) {
       hardStop();
       ev(F("BREAK")); oStr(MODE_NAMES[mode]); oFloat(peakF, 2); oFloat(peakPosMm, 4);
@@ -510,7 +727,7 @@ static void onSample(int32_t raw) {
     float t = resumeRec.target;
     if (cfg.calValid && faultCode == F_NONE && t > cfg.brkMin && fabs(force - t) < 0.2f * t) {
       mode = M_HOLD; spTarget = t; spRate = resumeRec.rate; spCur = force; holdI = 0;
-      beginTest(); peakF = max(force, t);
+      beginTest(M_HOLD); peakF = max(force, t);
       ev(F("RESUME")); oFloat(t, 2); oFloat(force, 2); oEnd();
     } else {
       setResume(false, 0, 0);
@@ -629,6 +846,7 @@ static void printParams() {
   oBegin('P'); oStr("fault"); oStr(FAULT_NAMES[faultCode]); oEnd();
   oBegin('P'); oStr("motor"); oStr(motorEnabled ? "ON" : "OFF"); oEnd();
   oBegin('P'); oStr("nocell"); oLong(noCell ? 1 : 0); oEnd();
+  oBegin('P'); oStr("oled"); oStr(oledOk ? "OK" : "NONE"); oEnd();
 }
 
 static bool setParam(const char* key, float v) {
@@ -744,6 +962,11 @@ static void handleCommand(char* line) {
     ev(F("CALIBRATED")); oFloat(cfg.scale, 3); oEnd();
     sendOk(c); return;
   }
+  if (!strcmp(c, "TRESET")) {        // zero the OLED run timer
+    if (runActive) runStart(mode);   // mid-test: count again from now; new RUN event carries t0
+    else { runFrozenMs = 0; oledDirty = true; }   // idle: show 00:00.0 until the next test
+    sendOk(c); return;
+  }
   if (!strcmp(c, "MOVE")) {          // MOVE <mm> [mm/s]  (+ = tighten)
     if (n < 2) { sendErr(c, F("usage: MOVE <mm> [mm/s]")); return; }
     if (!motorEnabled) { sendErr(c, F("motor off, send ON")); return; }
@@ -766,7 +989,7 @@ static void handleCommand(char* line) {
     if (r <= 0 || r > 500) { sendErr(c, F("rate 0..500 N/s")); return; }
     bool fresh = (mode != M_HOLD);
     spTarget = a1; spRate = r;
-    if (fresh) { spCur = force; holdI = 0; beginTest(); }
+    if (fresh) { spCur = force; holdI = 0; beginTest(M_HOLD); }
     peakF = force;                     // a new (possibly lower) target resets the break reference
     mode = M_HOLD;
     setResume(true, spTarget, spRate);
@@ -777,14 +1000,14 @@ static void handleCommand(char* line) {
     if (mode != M_IDLE) { sendErr(c, F("test running, STOP first")); return; }
     if (n < 2 || a1 <= 0 || a1 > 120) { sendErr(c, F("rate 0..120 mm/min")); return; }
     rampSps = a1 / 60.0f * spm;
-    beginTest(); mode = M_RAMP; sendOk(c); return;
+    beginTest(M_RAMP); mode = M_RAMP; sendOk(c); return;
   }
   if (!strcmp(c, "RAMPF")) {         // RAMPF <N/s>  constant force rate to break / fmax
     if (!needReady(c) || !needCal(c)) return;
     if (mode != M_IDLE) { sendErr(c, F("test running, STOP first")); return; }
     if (n < 2 || a1 <= 0 || a1 > 200) { sendErr(c, F("rate 0..200 N/s")); return; }
     spTarget = cfg.fmax + 1.0f; spRate = a1; spCur = force; holdI = 0;
-    beginTest(); mode = M_RAMPF; sendOk(c); return;
+    beginTest(M_RAMPF); mode = M_RAMPF; sendOk(c); return;
   }
   if (!strcmp(c, "INCR")) {          // INCR <dN> [N/s]  change tension by dN from now, then stop
     if (!needReady(c) || !needCal(c)) return;
@@ -797,7 +1020,7 @@ static void handleCommand(char* line) {
     incTarget = t; incDir = (a1 > 0) ? 1 : -1;
     spTarget = (incDir > 0) ? cfg.fmax + 1.0f : 0.0f;   // run past the target; stop on reaching it
     spRate = r; spCur = force; holdI = 0;
-    beginTest(); mode = M_INCR;
+    beginTest(M_INCR); mode = M_INCR;
     ev(F("INCR")); oFloat(force, 2); oFloat(incTarget, 2); oEnd();
     sendOk(c); return;
   }
@@ -811,7 +1034,7 @@ static void handleCommand(char* line) {
     cyLo = a1; cyHi = a2; cySps = a3 / 60.0f * spm; cyN = (uint16_t)a4; cyDwellS = n > 5 ? max(a5, 0.0f) : 0;
     cyDone = 0; cyUp = true; cyDwelling = false; cyPeak = force; cyValley = force; cyUpPeak = force;
     cyLastUpTravel = 0;
-    beginTest(); cyPhaseStartPos = testStartPos;
+    beginTest(M_CYCLE); cyPhaseStartPos = testStartPos;
     mode = M_CYCLE; sendOk(c); return;
   }
   sendErr(c, F("unknown command"));
@@ -893,6 +1116,9 @@ void setup() {
   // unprompted. `GET` reports rst/boots, and the dashboard notices dev_ms going back.
   CRUMB(104);
 
+  oledInit();                              // optional; absent display is retried in loop()
+  oledRetryMs = millis();
+
   EEPROM.get(RES_ADDR, resumeRec);
   resumePending = (resumeRec.magic == RES_MAGIC && resumeRec.active == 1);
 
@@ -940,4 +1166,6 @@ void loop() {
     emitData(NAN, 0);                        // heartbeat while the load cell is silent
   }
   CRUMB(8);
+  oledTask();                                // run timer display, <= ~0.5 ms per pass
+  CRUMB(9);
 }
